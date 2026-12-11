@@ -13,12 +13,6 @@ static void gli_thunk_7_glBlendFunc(void *gli_ctx, GLenum sfactor, GLenum dfacto
     if (tbl && tbl->BlendFunc) tbl->BlendFunc(sfactor, dfactor);
 }
 
-static void gli_thunk_10_glClear(void *gli_ctx, GLbitfield mask)
-{
-    struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
-    if (tbl && tbl->Clear) tbl->Clear(mask);
-}
-
 static void gli_thunk_12_glClearColor(void *gli_ctx, GLclampf red, GLclampf green, GLclampf blue, GLclampf alpha)
 {
     struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
@@ -97,18 +91,6 @@ static void gli_thunk_64_glDisableClientState(void *gli_ctx, GLenum array)
     if (tbl && tbl->DisableClientState) tbl->DisableClientState(array);
 }
 
-static void gli_thunk_65_glDrawArrays(void *gli_ctx, GLenum mode, GLint first, GLsizei count)
-{
-    struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
-    if (tbl && tbl->DrawArrays) tbl->DrawArrays(mode, first, count);
-}
-
-static void gli_thunk_67_glDrawElements(void *gli_ctx, GLenum mode, GLsizei count, GLenum type, const GLvoid *indices)
-{
-    struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
-    if (tbl && tbl->DrawElements) tbl->DrawElements(mode, count, type, indices);
-}
-
 static void gli_thunk_72_glEnable(void *gli_ctx, GLenum cap)
 {
     struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
@@ -119,18 +101,6 @@ static void gli_thunk_73_glEnableClientState(void *gli_ctx, GLenum array)
 {
     struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
     if (tbl && tbl->EnableClientState) tbl->EnableClientState(array);
-}
-
-static void gli_thunk_89_glFinish(void *gli_ctx)
-{
-    struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
-    if (tbl && tbl->Finish) tbl->Finish();
-}
-
-static void gli_thunk_90_glFlush(void *gli_ctx)
-{
-    struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
-    if (tbl && tbl->Flush) tbl->Flush();
 }
 
 static void gli_thunk_91_glFogf(void *gli_ctx, GLenum pname, GLfloat param)
@@ -337,12 +307,6 @@ static void gli_thunk_188_glNormalPointer(void *gli_ctx, GLenum type, GLsizei st
     if (tbl && tbl->NormalPointer) tbl->NormalPointer(type, stride, pointer);
 }
 
-static void gli_thunk_195_glPixelStorei(void *gli_ctx, GLenum pname, GLint param)
-{
-    struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
-    if (tbl && tbl->PixelStorei) tbl->PixelStorei(pname, param);
-}
-
 static void gli_thunk_199_glPointSize(void *gli_ctx, GLfloat size)
 {
     struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
@@ -383,12 +347,6 @@ static void gli_thunk_250_glScalef(void *gli_ctx, GLfloat x, GLfloat y, GLfloat 
 {
     struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
     if (tbl && tbl->Scalef) tbl->Scalef(x, y, z);
-}
-
-static void gli_thunk_251_glScissor(void *gli_ctx, GLint x, GLint y, GLsizei width, GLsizei height)
-{
-    struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
-    if (tbl && tbl->Scissor) tbl->Scissor(x, y, width, height);
 }
 
 static void gli_thunk_253_glShadeModel(void *gli_ctx, GLenum mode)
@@ -445,12 +403,6 @@ static void gli_thunk_293_glTexEnviv(void *gli_ctx, GLenum target, GLenum pname,
     if (tbl && tbl->TexEnviv) tbl->TexEnviv(target, pname, params);
 }
 
-static void gli_thunk_301_glTexImage2D(void *gli_ctx, GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid *pixels)
-{
-    struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
-    if (tbl && tbl->TexImage2D) tbl->TexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
-}
-
 static void gli_thunk_302_glTexParameterf(void *gli_ctx, GLenum target, GLenum pname, GLfloat param)
 {
     struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
@@ -473,12 +425,6 @@ static void gli_thunk_305_glTexParameteriv(void *gli_ctx, GLenum target, GLenum 
 {
     struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
     if (tbl && tbl->TexParameteriv) tbl->TexParameteriv(target, pname, params);
-}
-
-static void gli_thunk_307_glTexSubImage2D(void *gli_ctx, GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels)
-{
-    struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
-    if (tbl && tbl->TexSubImage2D) tbl->TexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
 }
 
 static void gli_thunk_309_glTranslatef(void *gli_ctx, GLfloat x, GLfloat y, GLfloat z)
@@ -521,12 +467,6 @@ static void gli_thunk_341_glClientActiveTexture(void *gli_ctx, GLenum texture)
 {
     struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
     if (tbl && tbl->ClientActiveTexture) tbl->ClientActiveTexture(texture);
-}
-
-static void gli_thunk_342_glActiveTexture(void *gli_ctx, GLenum texture)
-{
-    struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
-    if (tbl && tbl->ActiveTexture) tbl->ActiveTexture(texture);
 }
 
 static void gli_thunk_369_glMultiTexCoord4f(void *gli_ctx, GLenum target, GLfloat s, GLfloat t, GLfloat r, GLfloat q)
@@ -691,18 +631,6 @@ static GLuint gli_thunk_594_glCreateShader(void *gli_ctx, GLenum type)
     return (tbl && tbl->CreateShader) ? tbl->CreateShader(type) : (GLuint)0;
 }
 
-static void gli_thunk_595_glShaderSource(void *gli_ctx, GLuint shader, GLsizei count, const GLchar * const *string, const GLint *length)
-{
-    struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
-    if (tbl && tbl->ShaderSource) tbl->ShaderSource(shader, count, string, length);
-}
-
-static void gli_thunk_596_glCompileShader(void *gli_ctx, GLuint shader)
-{
-    struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
-    if (tbl && tbl->CompileShader) tbl->CompileShader(shader);
-}
-
 static GLuint gli_thunk_597_glCreateProgram(void *gli_ctx)
 {
     struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
@@ -713,12 +641,6 @@ static void gli_thunk_598_glAttachShader(void *gli_ctx, GLuint program, GLuint s
 {
     struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
     if (tbl && tbl->AttachShader) tbl->AttachShader(program, shader);
-}
-
-static void gli_thunk_599_glLinkProgram(void *gli_ctx, GLuint program)
-{
-    struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
-    if (tbl && tbl->LinkProgram) tbl->LinkProgram(program);
 }
 
 static void gli_thunk_600_glUseProgram(void *gli_ctx, GLuint program)
@@ -1091,12 +1013,6 @@ static GLenum gli_thunk_675_glCheckFramebufferStatus(void *gli_ctx, GLenum targe
 {
     struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
     return (tbl && tbl->CheckFramebufferStatus) ? tbl->CheckFramebufferStatus(target) : (GLenum)0;
-}
-
-static void gli_thunk_677_glFramebufferTexture2D(void *gli_ctx, GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level)
-{
-    struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
-    if (tbl && tbl->FramebufferTexture2D) tbl->FramebufferTexture2D(target, attachment, textarget, texture, level);
 }
 
 static void gli_thunk_678_glFramebufferTexture3D(void *gli_ctx, GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level, GLint layer)
@@ -1699,22 +1615,10 @@ static void gli_thunk_900_glReleaseShaderCompiler(void *gli_ctx)
     if (tbl && tbl->ReleaseShaderCompiler) tbl->ReleaseShaderCompiler();
 }
 
-static void gli_thunk_901_glDiscardFramebufferEXT(void *gli_ctx, GLenum target, GLsizei numAttachments, const GLenum *attachments)
-{
-    struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
-    if (tbl && tbl->DiscardFramebufferEXT) tbl->DiscardFramebufferEXT(target, numAttachments, attachments);
-}
-
 static void gli_thunk_902_glFramebufferParameteriAPPLE(void *gli_ctx, GLenum target, GLenum pname, GLint param)
 {
     struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
     if (tbl && tbl->FramebufferParameteri) tbl->FramebufferParameteri(target, pname, param);
-}
-
-static GLsync gli_thunk_905_glFenceSyncAPPLE(void *gli_ctx, GLenum condition, GLbitfield flags)
-{
-    struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
-    return (tbl && tbl->FenceSync) ? tbl->FenceSync(condition, flags) : (GLsync)0;
 }
 
 static GLboolean gli_thunk_906_glIsSyncAPPLE(void *gli_ctx, GLsync sync)
@@ -1727,18 +1631,6 @@ static void gli_thunk_907_glDeleteSyncAPPLE(void *gli_ctx, GLsync sync)
 {
     struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
     if (tbl && tbl->DeleteSync) tbl->DeleteSync(sync);
-}
-
-static GLenum gli_thunk_908_glClientWaitSyncAPPLE(void *gli_ctx, GLsync sync, GLbitfield flags, GLuint64 timeout)
-{
-    struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
-    return (tbl && tbl->ClientWaitSync) ? tbl->ClientWaitSync(sync, flags, timeout) : (GLenum)0;
-}
-
-static void gli_thunk_909_glWaitSyncAPPLE(void *gli_ctx, GLsync sync, GLbitfield flags, GLuint64 timeout)
-{
-    struct _glapi_table *tbl = mali_prepare_dispatch(gli_ctx);
-    if (tbl && tbl->WaitSync) tbl->WaitSync(sync, flags, timeout);
 }
 
 static void gli_thunk_910_glGetInteger64vAPPLE(void *gli_ctx, GLenum pname, GLint64 *params)
@@ -1763,7 +1655,6 @@ static void mali_install_generated_thunks(void **disp)
 {
     disp[1] = (void *)gli_thunk_1_glAlphaFunc; /* glAlphaFunc -> AlphaFunc */
     disp[7] = (void *)gli_thunk_7_glBlendFunc; /* glBlendFunc -> BlendFunc */
-    disp[10] = (void *)gli_thunk_10_glClear; /* glClear -> Clear */
     disp[12] = (void *)gli_thunk_12_glClearColor; /* glClearColor -> ClearColor */
     disp[15] = (void *)gli_thunk_15_glClearStencil; /* glClearStencil -> ClearStencil */
     disp[37] = (void *)gli_thunk_37_glColor4f; /* glColor4f -> Color4f */
@@ -1777,12 +1668,8 @@ static void mali_install_generated_thunks(void **disp)
     disp[61] = (void *)gli_thunk_61_glDepthMask; /* glDepthMask -> DepthMask */
     disp[63] = (void *)gli_thunk_63_glDisable; /* glDisable -> Disable */
     disp[64] = (void *)gli_thunk_64_glDisableClientState; /* glDisableClientState -> DisableClientState */
-    disp[65] = (void *)gli_thunk_65_glDrawArrays; /* glDrawArrays -> DrawArrays */
-    disp[67] = (void *)gli_thunk_67_glDrawElements; /* glDrawElements -> DrawElements */
     disp[72] = (void *)gli_thunk_72_glEnable; /* glEnable -> Enable */
     disp[73] = (void *)gli_thunk_73_glEnableClientState; /* glEnableClientState -> EnableClientState */
-    disp[89] = (void *)gli_thunk_89_glFinish; /* glFinish -> Finish */
-    disp[90] = (void *)gli_thunk_90_glFlush; /* glFlush -> Flush */
     disp[91] = (void *)gli_thunk_91_glFogf; /* glFogf -> Fogf */
     disp[92] = (void *)gli_thunk_92_glFogfv; /* glFogfv -> Fogfv */
     disp[95] = (void *)gli_thunk_95_glFrontFace; /* glFrontFace -> FrontFace */
@@ -1817,7 +1704,6 @@ static void mali_install_generated_thunks(void **disp)
     disp[176] = (void *)gli_thunk_176_glMultMatrixf; /* glMultMatrixf -> MultMatrixf */
     disp[182] = (void *)gli_thunk_182_glNormal3f; /* glNormal3f -> Normal3f */
     disp[188] = (void *)gli_thunk_188_glNormalPointer; /* glNormalPointer -> NormalPointer */
-    disp[195] = (void *)gli_thunk_195_glPixelStorei; /* glPixelStorei -> PixelStorei */
     disp[199] = (void *)gli_thunk_199_glPointSize; /* glPointSize -> PointSize */
     disp[201] = (void *)gli_thunk_201_glPolygonOffset; /* glPolygonOffset -> PolygonOffset */
     disp[205] = (void *)gli_thunk_205_glPopMatrix; /* glPopMatrix -> PopMatrix */
@@ -1825,7 +1711,6 @@ static void mali_install_generated_thunks(void **disp)
     disp[237] = (void *)gli_thunk_237_glReadPixels; /* glReadPixels -> ReadPixels */
     disp[248] = (void *)gli_thunk_248_glRotatef; /* glRotatef -> Rotatef */
     disp[250] = (void *)gli_thunk_250_glScalef; /* glScalef -> Scalef */
-    disp[251] = (void *)gli_thunk_251_glScissor; /* glScissor -> Scissor */
     disp[253] = (void *)gli_thunk_253_glShadeModel; /* glShadeModel -> ShadeModel */
     disp[254] = (void *)gli_thunk_254_glStencilFunc; /* glStencilFunc -> StencilFunc */
     disp[255] = (void *)gli_thunk_255_glStencilMask; /* glStencilMask -> StencilMask */
@@ -1835,12 +1720,10 @@ static void mali_install_generated_thunks(void **disp)
     disp[291] = (void *)gli_thunk_291_glTexEnvfv; /* glTexEnvfv -> TexEnvfv */
     disp[292] = (void *)gli_thunk_292_glTexEnvi; /* glTexEnvi -> TexEnvi */
     disp[293] = (void *)gli_thunk_293_glTexEnviv; /* glTexEnviv -> TexEnviv */
-    disp[301] = (void *)gli_thunk_301_glTexImage2D; /* glTexImage2D -> TexImage2D */
     disp[302] = (void *)gli_thunk_302_glTexParameterf; /* glTexParameterf -> TexParameterf */
     disp[303] = (void *)gli_thunk_303_glTexParameterfv; /* glTexParameterfv -> TexParameterfv */
     disp[304] = (void *)gli_thunk_304_glTexParameteri; /* glTexParameteri -> TexParameteri */
     disp[305] = (void *)gli_thunk_305_glTexParameteriv; /* glTexParameteriv -> TexParameteriv */
-    disp[307] = (void *)gli_thunk_307_glTexSubImage2D; /* glTexSubImage2D -> TexSubImage2D */
     disp[309] = (void *)gli_thunk_309_glTranslatef; /* glTranslatef -> Translatef */
     disp[334] = (void *)gli_thunk_334_glVertexPointer; /* glVertexPointer -> VertexPointer */
     disp[335] = (void *)gli_thunk_335_glViewport; /* glViewport -> Viewport */
@@ -1848,7 +1731,6 @@ static void mali_install_generated_thunks(void **disp)
     disp[337] = (void *)gli_thunk_337_glBlendColor; /* glBlendColor -> BlendColor */
     disp[338] = (void *)gli_thunk_338_glBlendEquation; /* glBlendEquation -> BlendEquation */
     disp[341] = (void *)gli_thunk_341_glClientActiveTexture; /* glClientActiveTexture -> ClientActiveTexture */
-    disp[342] = (void *)gli_thunk_342_glActiveTexture; /* glActiveTexture -> ActiveTexture */
     disp[369] = (void *)gli_thunk_369_glMultiTexCoord4f; /* glMultiTexCoord4f -> MultiTexCoord4fARB */
     disp[379] = (void *)gli_thunk_379_glCompressedTexImage3D; /* glCompressedTexImage3D -> CompressedTexImage3D */
     disp[380] = (void *)gli_thunk_380_glCompressedTexImage2D; /* glCompressedTexImage2D -> CompressedTexImage2D */
@@ -1876,11 +1758,8 @@ static void mali_install_generated_thunks(void **disp)
     disp[586] = (void *)gli_thunk_586_glStencilOpSeparate; /* glStencilOpSeparate -> StencilOpSeparate */
     disp[593] = (void *)gli_thunk_593_glDetachShader; /* glDetachShader -> DetachShader */
     disp[594] = (void *)gli_thunk_594_glCreateShader; /* glCreateShader -> CreateShader */
-    disp[595] = (void *)gli_thunk_595_glShaderSource; /* glShaderSource -> ShaderSource */
-    disp[596] = (void *)gli_thunk_596_glCompileShader; /* glCompileShader -> CompileShader */
     disp[597] = (void *)gli_thunk_597_glCreateProgram; /* glCreateProgram -> CreateProgram */
     disp[598] = (void *)gli_thunk_598_glAttachShader; /* glAttachShader -> AttachShader */
-    disp[599] = (void *)gli_thunk_599_glLinkProgram; /* glLinkProgram -> LinkProgram */
     disp[600] = (void *)gli_thunk_600_glUseProgram; /* glUseProgram -> UseProgram */
     disp[601] = (void *)gli_thunk_601_glValidateProgram; /* glValidateProgram -> ValidateProgram */
     disp[602] = (void *)gli_thunk_602_glUniform1f; /* glUniform1f -> Uniform1f */
@@ -1943,7 +1822,6 @@ static void mali_install_generated_thunks(void **disp)
     disp[673] = (void *)gli_thunk_673_glDeleteFramebuffers; /* glDeleteFramebuffers -> DeleteFramebuffers */
     disp[674] = (void *)gli_thunk_674_glGenFramebuffers; /* glGenFramebuffers -> GenFramebuffers */
     disp[675] = (void *)gli_thunk_675_glCheckFramebufferStatus; /* glCheckFramebufferStatus -> CheckFramebufferStatus */
-    disp[677] = (void *)gli_thunk_677_glFramebufferTexture2D; /* glFramebufferTexture2D -> FramebufferTexture2D */
     disp[678] = (void *)gli_thunk_678_glFramebufferTexture3D; /* glFramebufferTexture3D -> FramebufferTexture3D */
     disp[680] = (void *)gli_thunk_680_glGetFramebufferAttachmentParameteriv; /* glGetFramebufferAttachmentParameteriv -> GetFramebufferAttachmentParameteriv */
     disp[681] = (void *)gli_thunk_681_glGenerateMipmap; /* glGenerateMipmap -> GenerateMipmap */
@@ -2044,13 +1922,9 @@ static void mali_install_generated_thunks(void **disp)
     disp[898] = (void *)gli_thunk_898_glShaderBinary; /* glShaderBinary -> ShaderBinary */
     disp[899] = (void *)gli_thunk_899_glGetShaderPrecisionFormat; /* glGetShaderPrecisionFormat -> GetShaderPrecisionFormat */
     disp[900] = (void *)gli_thunk_900_glReleaseShaderCompiler; /* glReleaseShaderCompiler -> ReleaseShaderCompiler */
-    disp[901] = (void *)gli_thunk_901_glDiscardFramebufferEXT; /* glDiscardFramebufferEXT -> DiscardFramebufferEXT */
     disp[902] = (void *)gli_thunk_902_glFramebufferParameteriAPPLE; /* glFramebufferParameteriAPPLE -> FramebufferParameteri */
-    disp[905] = (void *)gli_thunk_905_glFenceSyncAPPLE; /* glFenceSyncAPPLE -> FenceSync */
     disp[906] = (void *)gli_thunk_906_glIsSyncAPPLE; /* glIsSyncAPPLE -> IsSync */
     disp[907] = (void *)gli_thunk_907_glDeleteSyncAPPLE; /* glDeleteSyncAPPLE -> DeleteSync */
-    disp[908] = (void *)gli_thunk_908_glClientWaitSyncAPPLE; /* glClientWaitSyncAPPLE -> ClientWaitSync */
-    disp[909] = (void *)gli_thunk_909_glWaitSyncAPPLE; /* glWaitSyncAPPLE -> WaitSync */
     disp[910] = (void *)gli_thunk_910_glGetInteger64vAPPLE; /* glGetInteger64vAPPLE -> GetInteger64v */
     disp[911] = (void *)gli_thunk_911_glGetSyncivAPPLE; /* glGetSyncivAPPLE -> GetSynciv */
     disp[912] = (void *)gli_thunk_912_glTexStorage2DEXT; /* glTexStorage2DEXT -> TexStorage2D */

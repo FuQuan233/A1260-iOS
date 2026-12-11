@@ -37,7 +37,8 @@ extern int IOConnectUnmapMemory(unsigned int conn, uint32_t memType, unsigned in
     unsigned long atAddr);
 
 #define XNU_DRM_VIRTUAL_FD  0x4d41  /* 'MA' */
-#define XNU_MAX_BOS         256
+#define XNU_MAX_BOS         896
+#define XNU_MASK_WORDS      14 /* 14 * 64 = 896 bits */
 #define XNU_MAX_SYNCOBJS    256
 
 /* MT6580MaliUserClient selectors */
@@ -58,6 +59,9 @@ struct xnu_bo_entry {
     void    *cpu_map;
     uint32_t map_refcnt;
     uint32_t open_refcnt;
+    uint8_t  cpu_dirty;
+    uint8_t  is_gp_bo;
+    uint32_t last_flush_seq;
 };
 
 static pthread_mutex_t g_shim_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -66,6 +70,31 @@ static int g_refcnt = 0;
 static uint64_t g_hw_info[6] = { 0 };
 static struct xnu_bo_entry g_bos[XNU_MAX_BOS];
 static uint32_t g_next_ctx_id = 1;
+static uint32_t g_submit_seq = 1;
+static uint32_t g_last_gp_upload_h = 0;
+static uint32_t g_gp_err_cnt = 0;
+static uint32_t g_pp_err_cnt = 0;
+static uint64_t g_stat_gp_us = 0;
+static uint64_t g_stat_pp_us = 0;
+static uint32_t g_stat_gp_cnt = 0;
+static uint32_t g_stat_pp_cnt = 0;
+static uint64_t g_stat_flush_bytes = 0;
+
+void xnu_drm_take_stats(uint64_t *gp_us, uint64_t *pp_us,
+                        uint32_t *gp_cnt, uint32_t *pp_cnt,
+                        uint64_t *flush_bytes)
+{
+    if (gp_us) *gp_us = g_stat_gp_us;
+    if (pp_us) *pp_us = g_stat_pp_us;
+    if (gp_cnt) *gp_cnt = g_stat_gp_cnt;
+    if (pp_cnt) *pp_cnt = g_stat_pp_cnt;
+    if (flush_bytes) *flush_bytes = g_stat_flush_bytes;
+    g_stat_gp_us = 0;
+    g_stat_pp_us = 0;
+    g_stat_gp_cnt = 0;
+    g_stat_pp_cnt = 0;
+    g_stat_flush_bytes = 0;
+}
 static uint8_t g_syncobjs[XNU_MAX_SYNCOBJS];
 
 int xnu_drm_open(unsigned int svc)
@@ -127,6 +156,12 @@ void xnu_drm_get_hw_info(int fd, uint32_t *num_pp, uint32_t *gp_ver, uint32_t *p
     if (pp_ver) *pp_ver = (uint32_t)g_hw_info[3];
 }
 
+void xnu_drm_get_err_counts(uint32_t *gp_err, uint32_t *pp_err)
+{
+    if (gp_err) *gp_err = g_gp_err_cnt;
+    if (pp_err) *pp_err = g_pp_err_cnt;
+}
+
 int xnu_drm_map_iosurface(int fd, uint32_t surface_id,
                           uint32_t *out_handle, uint32_t *out_gpu_va,
                           uint32_t *out_w, uint32_t *out_h,
@@ -162,6 +197,7 @@ int xnu_drm_map_iosurface(int fd, uint32_t surface_id,
     g_bos[h].cpu_map = NULL;
     g_bos[h].map_refcnt = 0;
     g_bos[h].open_refcnt = 1;
+    g_bos[h].cpu_dirty = 1;
 
     if (out_handle)    *out_handle    = h;
     if (out_gpu_va)    *out_gpu_va    = (uint32_t)out[1];
@@ -198,6 +234,7 @@ void *xnu_drm_bo_map(int fd, uint32_t handle, uint32_t size)
     }
     if (g_bos[handle].cpu_map) {
         g_bos[handle].map_refcnt++;
+        g_bos[handle].cpu_dirty = 1;
         void *p = g_bos[handle].cpu_map;
         pthread_mutex_unlock(&g_shim_lock);
         return p;
@@ -212,6 +249,7 @@ void *xnu_drm_bo_map(int fd, uint32_t handle, uint32_t size)
     }
     g_bos[handle].cpu_map = (void *)addr;
     g_bos[handle].map_refcnt = 1;
+    g_bos[handle].cpu_dirty = 1;
     pthread_mutex_unlock(&g_shim_lock);
     return (void *)addr;
 }
@@ -228,6 +266,13 @@ void xnu_drm_bo_unmap(int fd, uint32_t handle, void *ptr, uint32_t size)
         }
     }
     pthread_mutex_unlock(&g_shim_lock);
+}
+
+void xnu_drm_mark_dirty(int fd, uint32_t handle)
+{
+    (void)fd;
+    if (handle > 0 && handle < XNU_MAX_BOS && g_bos[handle].in_use)
+        g_bos[handle].cpu_dirty = 1;
 }
 
 /* ---- Standard libdrm APIs called by Mesa Gallium Lima ---- */
@@ -296,6 +341,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
         g_bos[h].cpu_map = NULL;
         g_bos[h].map_refcnt = 0;
         g_bos[h].open_refcnt = 1;
+        g_bos[h].cpu_dirty = 1;
         req->handle = h;
         req->size   = (uint32_t)out[2];
         pthread_mutex_unlock(&g_shim_lock);
@@ -371,6 +417,62 @@ int drmIoctl(int fd, unsigned long request, void *arg)
         const void *frame_ptr = (const void *)(uintptr_t)req->frame;
         uint32_t frame_sz = req->frame_size;
         uint32_t pipe = req->pipe;
+
+        /* Build exact 896-bit BO cache-sync bitmask (14 u64s) + up to 4 packed postHandles
+         * so kernel only flushes dirty/stream job BOs before GP/PP and only invalidates
+         * written render-target BOs after PP. */
+        uint64_t scalars[16] = { 0 };
+        uint32_t post_handles[4] = { 0, 0, 0, 0 };
+        unsigned post_cnt = 0;
+        const struct drm_lima_gem_submit_bo *sbo =
+            (const struct drm_lima_gem_submit_bo *)(uintptr_t)req->bos;
+        uint32_t nr_bos = req->nr_bos;
+        if (pipe == LIMA_PIPE_GP)
+            ++g_submit_seq;
+        uint32_t cur_seq = g_submit_seq;
+        if (sbo && nr_bos > 0) {
+            if (pipe == LIMA_PIPE_GP && g_last_gp_upload_h > 0 &&
+                g_last_gp_upload_h < XNU_MAX_BOS && g_bos[g_last_gp_upload_h].in_use) {
+                /* Ensure previous uploader BO is also clean before GP in case
+                 * lima_pack_reload_plbu_cmd wrote reload_gl_pos just before rollover. */
+                scalars[g_last_gp_upload_h >> 6] |= (1ULL << (g_last_gp_upload_h & 63));
+                g_bos[g_last_gp_upload_h].last_flush_seq = cur_seq;
+            }
+            for (uint32_t i = 0; i < nr_bos; ++i) {
+                uint32_t h = sbo[i].handle;
+                if (h == 0 || h >= XNU_MAX_BOS || !g_bos[h].in_use) continue;
+                int need_pre = g_bos[h].cpu_dirty;
+                if (pipe == LIMA_PIPE_GP) {
+                    if (!(sbo[i].flags & LIMA_SUBMIT_BO_WRITE)) {
+                        g_bos[h].is_gp_bo = 1;
+                        if (g_bos[h].size == 65536U || g_bos[h].size == 1048576U)
+                            g_last_gp_upload_h = h;
+                        need_pre = 1;
+                    }
+                } else {
+                    /* PP: flush cpu_dirty textures (always set on cache-reuse & map-write!),
+                     * small stream BOs (<=64 KiB), or GP streaming BOs not flushed in GP. */
+                    if (g_bos[h].size <= 65536U)
+                        need_pre = 1;
+                    else if (g_bos[h].is_gp_bo && g_bos[h].last_flush_seq != cur_seq)
+                        need_pre = 1;
+                }
+                if (need_pre) {
+                    if (!(scalars[h >> 6] & (1ULL << (h & 63))))
+                        g_stat_flush_bytes += g_bos[h].size;
+                    scalars[h >> 6] |= (1ULL << (h & 63));
+                    g_bos[h].cpu_dirty = 0;
+                    g_bos[h].last_flush_seq = cur_seq;
+                }
+                if (pipe == LIMA_PIPE_PP && (sbo[i].flags & LIMA_SUBMIT_BO_WRITE)) {
+                    if (post_cnt < 4)
+                        post_handles[post_cnt++] = h;
+                    g_stat_flush_bytes += g_bos[h].size;
+                }
+            }
+        }
+        scalars[14] = (uint64_t)post_handles[0] | ((uint64_t)post_handles[1] << 32);
+        scalars[15] = (uint64_t)post_handles[2] | ((uint64_t)post_handles[3] << 32);
         pthread_mutex_unlock(&g_shim_lock);
 
         uint64_t out[2] = { 0 };
@@ -382,7 +484,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
                 return -1;
             }
             kr = IOConnectCallMethod(conn, MALI_SEL_SUBMIT_GP,
-                                     NULL, 0, frame_ptr, sizeof(struct drm_lima_gp_frame),
+                                     scalars, XNU_MASK_WORDS, frame_ptr, sizeof(struct drm_lima_gp_frame),
                                      out, &out_cnt, NULL, NULL);
         } else if (pipe == LIMA_PIPE_PP) {
             if (frame_sz < sizeof(struct drm_lima_m400_pp_frame)) {
@@ -390,31 +492,35 @@ int drmIoctl(int fd, unsigned long request, void *arg)
                 return -1;
             }
             kr = IOConnectCallMethod(conn, MALI_SEL_SUBMIT_PP,
-                                     NULL, 0, frame_ptr, sizeof(struct drm_lima_m400_pp_frame),
+                                     scalars, 16, frame_ptr, sizeof(struct drm_lima_m400_pp_frame),
                                      out, &out_cnt, NULL, NULL);
         } else {
             errno = EINVAL;
             return -1;
         }
         if (kr != 0) {
+            if (pipe == LIMA_PIPE_GP) g_gp_err_cnt++;
+            else g_pp_err_cnt++;
             fprintf(stderr, "[xnu-drm] submit pipe=%u failed kr=0x%x irq=0x%llx us=%llu\n",
                     pipe, kr, (unsigned long long)out[0], (unsigned long long)out[1]);
             errno = EIO;
             return -1;
         }
+        if (pipe == LIMA_PIPE_GP) { g_stat_gp_us += out[1]; g_stat_gp_cnt++; }
+        else { g_stat_pp_us += out[1]; g_stat_pp_cnt++; }
         return 0;
     }
 
     case DRM_IOCTL_LIMA_GEM_WAIT: {
-        /* Kernel SUBMIT_GP / SUBMIT_PP already execute synchronously and flush L2 + CPU cache */
+        /* Kernel SUBMIT_GP / SUBMIT_PP already execute synchronously and invalidate
+         * written render targets via postMask; mark BO cpu_dirty when CPU will write. */
         struct drm_lima_gem_wait *req = (struct drm_lima_gem_wait *)arg;
         uint32_t h = req->handle;
-        pthread_mutex_unlock(&g_shim_lock);
-        if (h > 0 && h < XNU_MAX_BOS) {
-            uint64_t in[1] = { h };
-            IOConnectCallMethod(conn, MALI_SEL_SYNC_BO,
-                                in, 1, NULL, 0, NULL, NULL, NULL, NULL);
+        if (h > 0 && h < XNU_MAX_BOS && g_bos[h].in_use) {
+            if (req->op & LIMA_GEM_WAIT_WRITE)
+                g_bos[h].cpu_dirty = 1;
         }
+        pthread_mutex_unlock(&g_shim_lock);
         return 0;
     }
 

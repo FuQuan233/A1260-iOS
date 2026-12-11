@@ -20,7 +20,7 @@ grep -oE '^((const char \*)|(void )|(uint32_t ))gld[A-Za-z0-9_]+' "$GPU_DIR/MT65
 echo "[build] Exporting $(wc -l < "$TMP_DIR/exports.txt") _gld* symbols"
 
 COMMON_CFLAGS=(
-  -O2 -fPIC -fno-stack-protector
+  -O2 -mfpu=neon -fPIC -fno-stack-protector
   -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC
   -I"$GPU_DIR"
   -I"$MESA/include"
@@ -29,7 +29,9 @@ COMMON_CFLAGS=(
   -I"$MESA/src/mesa"
   -I"$MESA/src/gallium/include"
   -I"$MESA/src/gallium/auxiliary"
+  -I"$MESA/src/gallium/drivers/lima"
   -I"$MESA/src/gallium/winsys/lima/drm"
+  -I"$MESA/src/panfrost/shared"
   -I"$BUILD/src"
   -I"$BUILD/src/mesa"
   -I"$BUILD/src/mapi/glapi/gen"

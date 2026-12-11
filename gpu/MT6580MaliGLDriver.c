@@ -243,8 +243,70 @@ uint32_t gldCreateContext(void *shr_ptr, void **ctx_ret, void *fmt,
         ctx->api            = (api_byte == 1) ? 1 : 2;
     }
     if (cfg) {
-        uint32_t *c = (uint32_t *)cfg;
-        c[0x74 / 4] = 3U; /* verified in libGPUSupportMercury::_gldCreateContext */
+        /* Exact GLDContextConfig fields verified from IMGSGX543GLDriver::sub_30173b98.
+         * Required by GLEngine::sub_325b3c88 (texImageIOSurface: / renderbufferStorage:)
+         * for max texture/renderbuffer size (4096) and NPOT/BGRA/FBO capability flags! */
+        uint8_t *b = (uint8_t *)cfg;
+        *(uint32_t *)(b + 0x00) = 0x20U;
+        *(uint32_t *)(b + 0x08) = 4096U; /* max viewport width */
+        *(uint32_t *)(b + 0x0c) = 4096U; /* max viewport height */
+        *(uint8_t  *)(b + 0x18) = 4U;    /* max samples */
+        *(uint8_t  *)(b + 0x19) = 1U;
+        *(uint8_t  *)(b + 0x1a) = 1U;
+        *(uint8_t  *)(b + 0x1c) = 0x51U;
+        *(uint16_t *)(b + 0x1e) = 0x05c1U;
+        *(uint8_t  *)(b + 0x2c) = 1U;
+        *(uint8_t  *)(b + 0x2d) = 1U;
+        *(uint8_t  *)(b + 0x2f) = 1U;
+        *(uint8_t  *)(b + 0x34) = 8U;
+        *(uint8_t  *)(b + 0x35) = 8U;
+        *(uint8_t  *)(b + 0x36) = 8U;
+        *(uint8_t  *)(b + 0x37) = 8U;
+        *(uint32_t *)(b + 0x40) = 0x3f800000U; /* 1.0f */
+        *(uint32_t *)(b + 0x44) = 0x43ff8000U; /* 511.0f */
+        *(uint32_t *)(b + 0x4c) = 0x3f800000U; /* 1.0f */
+        *(uint32_t *)(b + 0x50) = 0x41800000U; /* 16.0f */
+        *(uint32_t *)(b + 0x54) = 0x3f800000U; /* 1.0f */
+        *(uint8_t  *)(b + 0x58) = 1U;
+        *(uint8_t  *)(b + 0x59) = 1U;
+        *(uint8_t  *)(b + 0x5b) = 1U;
+        *(uint8_t  *)(b + 0x5d) = 1U;
+        *(uint8_t  *)(b + 0x5e) = 1U;
+        *(uint8_t  *)(b + 0x61) = 1U;
+        *(uint8_t  *)(b + 0x65) = 1U;
+        *(uint8_t  *)(b + 0x69) = 1U;
+        *(uint32_t *)(b + 0x74) = 3U;
+        *(uint32_t *)(b + 0x78) = 0x80U;
+        *(uint32_t *)(b + 0x7c) = 0x80U;
+        *(uint32_t *)(b + 0x8c) = 0x40000000U; /* 2.0f */
+        *(uint32_t *)(b + 0x90) = 0x40800000U; /* 4.0f */
+        *(uint16_t *)(b + 0x94) = 8U;
+        *(uint16_t *)(b + 0x96) = 8U;
+        *(uint16_t *)(b + 0x9a) = 8U;
+        *(uint16_t *)(b + 0x9c) = 4096U; /* max renderbuffer size */
+        *(uint16_t *)(b + 0xa2) = 4096U; /* max cubemap size */
+        *(uint16_t *)(b + 0xa4) = 4096U; /* max 2D texture size (checked by sub_325b3c88!) */
+        *(uint8_t  *)(b + 0xa6) = 4U;
+        *(uint8_t  *)(b + 0xaa) = 1U;
+        *(uint16_t *)(b + 0x148) = 0x100U;
+        *(uint32_t *)(b + 0x154) = 0x200U;
+        *(uint32_t *)(b + 0x1bc) = 0x20U;
+        *(uint16_t *)(b + 0x1cc) = 0x17U;
+        *(uint16_t *)(b + 0x1ce) = 0x17U;
+        *(uint16_t *)(b + 0x1d0) = 0x17U;
+        *(uint16_t *)(b + 0x1d4) = 0x0fU;
+        *(uint16_t *)(b + 0x1d6) = 0x7fU;
+        *(uint8_t  *)(b + 0x1d8) = 8U;
+        *(uint8_t  *)(b + 0x1d9) = 10U;
+        *(uint8_t  *)(b + 0x1da) = 0x17U;
+        *(uint32_t *)(b + 0x220) |= 0x00900010U;
+        *(uint32_t *)(b + 0x224) |= 0x00044000U;
+        *(uint32_t *)(b + 0x228) |= 0x0a00481eU;
+        *(uint32_t *)(b + 0x22c) |= 0x00000088U;
+        *(uint32_t *)(b + 0x230) |= 0x001f57ffU;
+        *(uint32_t *)(b + 0x234)  = 0x0cb9fff0U;
+        *(uint32_t *)(b + 0x238)  = 0x0cb9fc01U;
+        *(uint32_t *)(b + 0x23c)  = 0x0cb9fc0eU;
     }
 
     ctx->mesa_ctx = mali_mesa_create_context(
@@ -352,7 +414,7 @@ uint32_t gldPresentFramebufferData(void *ctx_ptr, void *fb, uint32_t flags)
     (void)fb; (void)flags;
     struct MaliContext *ctx = (struct MaliContext *)ctx_ptr;
     if (ctx && ctx->magic == MALI_CTX_MAGIC && ctx->mesa_ctx)
-        mali_mesa_flush_context(ctx->mesa_ctx, 1);
+        mali_mesa_flush_context(ctx->mesa_ctx, 1, "gldPresentFB");
     return 0;
 }
 
@@ -360,7 +422,7 @@ uint32_t gldFlushContext(void *ctx_ptr)
 {
     struct MaliContext *ctx = (struct MaliContext *)ctx_ptr;
     if (ctx && ctx->magic == MALI_CTX_MAGIC && ctx->mesa_ctx)
-        mali_mesa_flush_context(ctx->mesa_ctx, 0);
+        mali_mesa_flush_context(ctx->mesa_ctx, 0, "gldFlushCtx");
     return 0;
 }
 
@@ -368,15 +430,51 @@ uint32_t gldFinishContext(void *ctx_ptr)
 {
     struct MaliContext *ctx = (struct MaliContext *)ctx_ptr;
     if (ctx && ctx->magic == MALI_CTX_MAGIC && ctx->mesa_ctx)
-        mali_mesa_flush_context(ctx->mesa_ctx, 1);
+        mali_mesa_flush_context(ctx->mesa_ctx, 1, "gldFinishCtx");
     return 0;
 }
 
 uint32_t gldWaitForContext(void *ctx_ptr) { return gldFinishContext(ctx_ptr); }
-uint32_t gldTestObject(void *ctx, uint32_t type, void *obj) { (void)ctx; (void)type; (void)obj; return 0; }
-uint32_t gldFlushObject(void *ctx, uint32_t type, void *obj) { (void)ctx; (void)type; (void)obj; return 0; }
-uint32_t gldFinishObject(void *ctx, uint32_t type, void *obj) { (void)ctx; (void)type; (void)obj; return 0; }
-uint32_t gldWaitForObject(void *ctx, uint32_t type, void *obj) { (void)ctx; (void)type; (void)obj; return 0; }
+uint32_t gldTestObject(void *ctx, uint32_t type, uint32_t flags, void *obj)
+{
+    (void)ctx; (void)type; (void)flags; (void)obj;
+    return 1;
+}
+
+static uint32_t mali_flush_gld_obj(void *ctx_ptr, uint32_t type, uint32_t flags,
+                                   void *obj, const char *reason)
+{
+    (void)flags;
+    if (!obj) return 0;
+    struct MaliContext *ctx = (struct MaliContext *)ctx_ptr;
+    void *mesa_ctx = (ctx && ctx->magic == MALI_CTX_MAGIC) ? ctx->mesa_ctx : NULL;
+    uint32_t magic = *(uint32_t *)obj;
+    if (magic == MALI_TEX_MAGIC) {
+        struct MaliTextureObj *t = (struct MaliTextureObj *)obj;
+        if (t->gfx_tex)
+            mali_mesa_flush_object(mesa_ctx, t->gfx_tex, type, 1, reason);
+        return 0;
+    }
+    if (magic == 0x46424f30U /* FBO0 */) {
+        mali_mesa_flush_object(mesa_ctx, NULL, type, 1, reason);
+        return 0;
+    }
+    /* Buffers (BUF0), VAOs (VAO0), programs, etc. never require IOSurface readback */
+    return 0;
+}
+
+uint32_t gldFlushObject(void *ctx_ptr, uint32_t type, uint32_t flags, void *obj)
+{
+    return mali_flush_gld_obj(ctx_ptr, type, flags, obj, "gldFlushObj");
+}
+uint32_t gldFinishObject(void *ctx_ptr, uint32_t type, uint32_t flags, void *obj)
+{
+    return mali_flush_gld_obj(ctx_ptr, type, flags, obj, "gldFinishObj");
+}
+uint32_t gldWaitForObject(void *ctx_ptr, uint32_t type, uint32_t flags, void *obj)
+{
+    return mali_flush_gld_obj(ctx_ptr, type, flags, obj, "gldWaitObj");
+}
 
 /* ---- Generic Object Factory Helpers ---- */
 
@@ -411,12 +509,20 @@ uint32_t gldCreateTexture(void *shr, void **tex_ret, void *gfx_tex)
 }
 
 uint32_t gldIsTextureResident(void *shr, void *tex) { (void)shr; (void)tex; return 1; }
-uint32_t gldModifyTexture(void *shr, void *tex, uint32_t flags) { (void)shr; (void)tex; (void)flags; return 0; }
+uint32_t gldModifyTexture(void *shr, void *tex, uint32_t flags)
+{
+    (void)shr;
+    struct MaliTextureObj *t = (struct MaliTextureObj *)tex;
+    mali_mesa_trace("gldModifyTexture tex=%p flags=0x%x gfx=%p", tex, flags, t ? t->gfx_tex : NULL);
+    return 0;
+}
 uint32_t gldGenerateTexMipmaps(void *ctx, void *tex) { (void)ctx; (void)tex; return 0; }
 
 uint32_t gldLoadTexture(void *ctx_or_shr, void *tex_ptr)
 {
     struct MaliTextureObj *t = (struct MaliTextureObj *)tex_ptr;
+    mali_mesa_trace("gldLoadTexture ctx_or_shr=%p tex=%p magic=0x%x gfx=%p",
+                    ctx_or_shr, tex_ptr, t ? t->magic : 0, t ? t->gfx_tex : NULL);
     if (t && t->magic == MALI_TEX_MAGIC && t->gfx_tex) {
         void *mesa_ctx = NULL;
         struct MaliContext *maybe_ctx = (struct MaliContext *)ctx_or_shr;
@@ -424,7 +530,7 @@ uint32_t gldLoadTexture(void *ctx_or_shr, void *tex_ptr)
             mesa_ctx = maybe_ctx->mesa_ctx;
         mali_mesa_load_texture_iosurface(mesa_ctx, t->gfx_tex);
     }
-    return 0;
+    return 1; /* Verified from libGPUSupportMercury::_gldLoadTexture: returns 1 on success */
 }
 
 uint32_t gldUnbindTexture(void *ctx, void *tex) { (void)ctx; (void)tex; return 0; }
@@ -480,12 +586,24 @@ uint32_t gldDestroyVertexArray(void *ctx, void *va) { (void)ctx; return free_obj
 
 /* ---- Fences, Queries, Purgeability, Samplers ---- */
 uint32_t gldCreateFence(void *shr, void **f_ret) { (void)shr; return alloc_obj(f_ret, 0x464e4330U); }
-uint32_t gldSetFenceOnContext(void *ctx, void *f) { (void)ctx; (void)f; return 0; }
-uint32_t gldSetFenceOnQueue(void *q, void *f) { (void)q; (void)f; return 0; }
+uint32_t gldSetFenceOnContext(void *ctx_ptr, void *f)
+{
+    (void)f;
+    struct MaliContext *ctx = (struct MaliContext *)ctx_ptr;
+    mali_mesa_flush_context((ctx && ctx->magic == MALI_CTX_MAGIC) ? ctx->mesa_ctx : NULL, 1, "gldSetFenceCtx");
+    return 0;
+}
+uint32_t gldSetFenceOnQueue(void *q, void *f) { (void)q; (void)f; mali_mesa_flush_context(NULL, 1, "gldSetFenceQ"); return 0; }
 uint32_t gldClearFence(void *shr, void *f) { (void)shr; (void)f; return 0; }
-uint32_t gldFlushFenceOnQueue(void *q, void *f) { (void)q; (void)f; return 0; }
-uint32_t gldFinishFenceOnQueue(void *q, void *f) { (void)q; (void)f; return 0; }
-uint32_t gldWaitForFenceOnContext(void *ctx, void *f) { (void)ctx; (void)f; return 0; }
+uint32_t gldFlushFenceOnQueue(void *q, void *f) { (void)q; (void)f; mali_mesa_flush_context(NULL, 1, "gldFlushFenceQ"); return 0; }
+uint32_t gldFinishFenceOnQueue(void *q, void *f) { (void)q; (void)f; mali_mesa_flush_context(NULL, 1, "gldFinishFenceQ"); return 0; }
+uint32_t gldWaitForFenceOnContext(void *ctx_ptr, void *f)
+{
+    (void)f;
+    struct MaliContext *ctx = (struct MaliContext *)ctx_ptr;
+    mali_mesa_flush_context((ctx && ctx->magic == MALI_CTX_MAGIC) ? ctx->mesa_ctx : NULL, 1, "gldWaitFenceCtx");
+    return 0;
+}
 uint32_t gldWaitForFenceOnQueue(void *q, void *f) { (void)q; (void)f; return 0; }
 uint32_t gldGetFenceStatus(void *shr, void *f) { (void)shr; (void)f; return 1; }
 uint32_t gldGetFenceProfilingInfo(void *shr, void *f, void *info) { (void)shr; (void)f; (void)info; return 0; }
