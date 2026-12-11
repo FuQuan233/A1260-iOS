@@ -89,13 +89,13 @@ fi
 
 if [[ "$WAIT_MODE" == "usb" ]]; then
   for _ in $(seq 1 90); do
-    if [[ -e /dev/ttyACM0 ]]; then
+    if [[ -e /dev/ttyACM0 ]] && lsusb 2>/dev/null | grep -qi "1209:a126"; then
       echo "USB_CONSOLE_READY dev=/dev/ttyACM0 time=$(date +%T)"
       exit 0
     fi
     sleep 1
   done
-  echo "ERROR: /dev/ttyACM0 did not appear within 90s" >&2
+  echo "ERROR: A1260 USB console (1209:a126) /dev/ttyACM0 did not appear within 90s" >&2
   exit 1
 fi
 

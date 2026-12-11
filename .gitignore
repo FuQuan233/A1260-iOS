@@ -15,6 +15,7 @@ kernel/mach.development.*
 kernel/mach_kernel*
 
 # Build / test / runtime artifacts
+gpu/out/
 __pycache__/
 *.py[cod]
 *.o
