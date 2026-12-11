@@ -1,0 +1,464 @@
+diff --git a/xnu/SETUP/config/doconf b/xnu/SETUP/config/doconf
+old mode 100644
+new mode 100755
+index 9214e7f..2fc8fb7
+--- a/xnu/SETUP/config/doconf
++++ b/xnu/SETUP/config/doconf
+@@ -1,4 +1,4 @@
+-#!/bin/tcsh -f
++#!/usr/bin/env -S tcsh -f
+ set path = ($path .)
+ ######################################################################
+ # HISTORY
+diff --git a/xnu/SETUP/newvers b/xnu/SETUP/newvers
+old mode 100644
+new mode 100755
+diff --git a/xnu/bsd/conf/Makefile.template b/xnu/bsd/conf/Makefile.template
+index b06fe63..62a51c0 100644
+--- a/xnu/bsd/conf/Makefile.template
++++ b/xnu/bsd/conf/Makefile.template
+@@ -165,7 +165,6 @@ OBJS_ERROR_CAST_ALIGN =			\
+ 		net_str_id.o		\
+ 		netsrc.o		\
+ 		ntstat.o		\
+-		pf.o			\
+ 		pf_if.o			\
+ 		pf_ioctl.o		\
+ 		pf_norm.o		\
+diff --git a/xnu/bsd/kern/makesyscalls.sh b/xnu/bsd/kern/makesyscalls.sh
+old mode 100644
+new mode 100755
+diff --git a/xnu/bsd/sys/spawn_internal.h b/xnu/bsd/sys/spawn_internal.h
+index fe58338..d24fdf7 100644
+--- a/xnu/bsd/sys/spawn_internal.h
++++ b/xnu/bsd/sys/spawn_internal.h
+@@ -142,13 +142,10 @@ typedef struct _posix_spawnattr {
+ /*
+  * posix_spawn apptype and process attribute settings.
+  */
+-#if TARGET_OS_EMBEDDED || CONFIG_EMBEDDED
+ #define POSIX_SPAWN_APPTYPE_IOS_APPLEDAEMON    0x0001          /* it is an iOS apple daemon  */
+-#else /* TARGET_OS_EMBEDDED */
+ #define POSIX_SPAWN_APPTYPE_OSX_TAL	0x0001		/* it is a TAL app */
+ #define POSIX_SPAWN_APPTYPE_OSX_WIDGET	0x0002		/* it is a widget */
+ #define POSIX_SPAWN_APPTYPE_DELAYIDLESLEEP   0x10000000	/* Process is marked to delay idle sleep on disk IO */
+-#endif /* TARGET_OS_EMBEDDED */
+ 
+ /*
+  * Allowable posix_spawn() file actions
+diff --git a/xnu/bsd/vfs/vnode_if.sh b/xnu/bsd/vfs/vnode_if.sh
+old mode 100644
+new mode 100755
+diff --git a/xnu/config/generate_linker_exports.sh b/xnu/config/generate_linker_exports.sh
+old mode 100644
+new mode 100755
+diff --git a/xnu/config/list_supported.sh b/xnu/config/list_supported.sh
+old mode 100644
+new mode 100755
+diff --git a/xnu/config/newvers.pl b/xnu/config/newvers.pl
+old mode 100644
+new mode 100755
+diff --git a/xnu/iokit/IOKit/storage/Makefile b/xnu/iokit/IOKit/storage/Makefile
+new file mode 100644
+index 0000000..12c5b70
+--- /dev/null
++++ b/xnu/iokit/IOKit/storage/Makefile
+@@ -0,0 +1,15 @@
++export MakeInc_cmd=$(SRCROOT)/makedefs/MakeInc.cmd
++export MakeInc_def=$(SRCROOT)/makedefs/MakeInc.def
++export MakeInc_rule=$(SRCROOT)/makedefs/MakeInc.rule
++export MakeInc_dir=$(SRCROOT)/makedefs/MakeInc.dir
++
++include $(MakeInc_cmd)
++include $(MakeInc_def)
++
++EXPORT_MI_LIST = $(notdir $(wildcard $(SOURCE)/*.h))
++EXPORT_MI_DIR = IOKit/storage
++INSTALL_KF_MI_LIST = $(EXPORT_MI_LIST)
++INSTALL_MI_DIR = storage
++
++include $(MakeInc_rule)
++include $(MakeInc_dir)
+diff --git a/xnu/iokit/Kernel/IOService.cpp b/xnu/iokit/Kernel/IOService.cpp
+index a219405..9b7d913 100644
+--- a/xnu/iokit/Kernel/IOService.cpp
++++ b/xnu/iokit/Kernel/IOService.cpp
+@@ -1,5 +1,7 @@
+ /* HTC HD2 integration/publication changes: Garysss123, 2026-10-04. Original license notices are preserved. */
++#if defined(BOARD_CONFIG_QSD8250_LEO)
+ #include "../../../nokextd/IOS7NoKextd035.h"
++#endif
+ /*
+  * Copyright (c) 1998-2009 Apple Inc. All rights reserved.
+  *
+diff --git a/xnu/iokit/Kernel/IOStartIOKit.cpp b/xnu/iokit/Kernel/IOStartIOKit.cpp
+index 93a0486..cbbe0f6 100644
+--- a/xnu/iokit/Kernel/IOStartIOKit.cpp
++++ b/xnu/iokit/Kernel/IOStartIOKit.cpp
+@@ -1,5 +1,7 @@
+ /* HTC HD2 integration/publication changes: Garysss123, 2026-10-04. Original license notices are preserved. */
++#if defined(BOARD_CONFIG_QSD8250_LEO)
+ #include "../../../nokextd/IOS7NoKextd035.h"
++#endif
+ /*
+  * Copyright (c) 1998-2010 Apple Inc. All rights reserved.
+  *
+diff --git a/xnu/iokit/Kernel/IOUserClient.cpp b/xnu/iokit/Kernel/IOUserClient.cpp
+index 52ec197..50c4b20 100644
+--- a/xnu/iokit/Kernel/IOUserClient.cpp
++++ b/xnu/iokit/Kernel/IOUserClient.cpp
+@@ -1,5 +1,7 @@
+ /* HTC HD2 integration/publication changes: Garysss123, 2026-10-04. Original license notices are preserved. */
++#if defined(BOARD_CONFIG_QSD8250_LEO)
+ #include "../../../nokextd/IOS7NoKextd035.h"
++#endif
+ /*
+  * Copyright (c) 1998-2011 Apple Inc. All rights reserved.
+  *
+diff --git a/xnu/libkern/c++/OSKext.cpp b/xnu/libkern/c++/OSKext.cpp
+index add1d4c..009ebf6 100644
+--- a/xnu/libkern/c++/OSKext.cpp
++++ b/xnu/libkern/c++/OSKext.cpp
+@@ -1,5 +1,7 @@
+ /* HTC HD2 integration/publication changes: Garysss123, 2026-10-04. Original license notices are preserved. */
++#if defined(BOARD_CONFIG_QSD8250_LEO)
+ #include "../../../nokextd/IOS7NoKextd035.h"
++#endif
+ /*
+  * Copyright (c) 2008-2009 Apple Inc. All rights reserved.
+  *
+diff --git a/xnu/libkern/conf/Makefile.arm b/xnu/libkern/conf/Makefile.arm
+index d4a3035..fd34ca9 100644
+--- a/xnu/libkern/conf/Makefile.arm
++++ b/xnu/libkern/conf/Makefile.arm
+@@ -2,7 +2,9 @@
+ #BEGIN	Machine dependent Makefile fragment for i386
+ ######################################################################
+ 
++ifneq ($(UNAME_S),Linux)
+ OSAtomic.o_SFLAGS_ADD += -no-integrated-as
++endif
+ 
+ ######################################################################
+ #END	Machine dependent Makefile fragment for i386
+diff --git a/xnu/libkern/kxld/kxld_object.h b/xnu/libkern/kxld/kxld_object.h
+index 7435915..c0869da 100644
+--- a/xnu/libkern/kxld/kxld_object.h
++++ b/xnu/libkern/kxld/kxld_object.h
+@@ -57,7 +57,7 @@ kern_return_t kxld_object_init_from_macho(KXLDObject *object,
+     u_char *file, u_long size, const char *name,
+     struct kxld_array *section_order,
+     cpu_type_t cputype, cpu_subtype_t cpusubtype, KXLDFlags flags)
+-    __attribute__((nonnull(1,2,4) visibility("hidden")));
++    __attribute__((nonnull(1,2,4), visibility("hidden")));
+ 
+ void kxld_object_clear(KXLDObject *object)
+     __attribute__((nonnull, visibility("hidden")));
+diff --git a/xnu/libkern/libkern/version.h.template b/xnu/libkern/libkern/version.h.template
+index edb2f05..b6807d1 100644
+--- a/xnu/libkern/libkern/version.h.template
++++ b/xnu/libkern/libkern/version.h.template
+@@ -1,4 +1,4 @@
+-# HTC HD2 integration/publication changes: Garysss123, 2026-10-04. Original license notices are preserved.
++/* HTC HD2 integration/publication changes: Garysss123, 2026-10-04. Original license notices are preserved. */
+ /*
+  * Copyright (c) 2004 Apple Computer, Inc. All rights reserved.
+  *
+diff --git a/xnu/libsa/bootstrap.cpp b/xnu/libsa/bootstrap.cpp
+index dcbc23f..eacc804 100644
+--- a/xnu/libsa/bootstrap.cpp
++++ b/xnu/libsa/bootstrap.cpp
+@@ -1,5 +1,7 @@
+ /* HTC HD2 integration/publication changes: Garysss123, 2026-10-04. Original license notices are preserved. */
++#if defined(BOARD_CONFIG_QSD8250_LEO)
+ #include "../../nokextd/IOS7NoKextd035.h"
++#endif
+ /*
+  * Copyright (c) 2000 Apple Inc. All rights reserved.
+  *
+diff --git a/xnu/osfmk/arm/bcopyinout.s b/xnu/osfmk/arm/bcopyinout.s
+index ef112d5..e4490c0 100644
+--- a/xnu/osfmk/arm/bcopyinout.s
++++ b/xnu/osfmk/arm/bcopyinout.s
+@@ -76,8 +76,8 @@ EnterARM(copyinmsg)
+     str     r11, [r10, TH_RECOVER]
+ 	mov	r0, #0xE    /* EFAULT */
+ 	cmp	r3, #0x00
+-	ldmgtfd	sp!, {r4-r7}		/* r3 > 0 Restore r4-r7 */
+-	ldmltfd	sp!, {r4-r9}		/* r3 < 0 Restore r4-r9 */
++	ldmiagt	sp!, {r4-r7}		/* r3 > 0 Restore r4-r7 */
++	ldmialt	sp!, {r4-r9}		/* r3 < 0 Restore r4-r9 */
+ 	ldmfd	sp!, {r10-r11, pc}
+ 
+ .Lcopyin_guts:
+@@ -110,7 +110,7 @@ EnterARM(copyinmsg)
+ 
+ 	/* Quad-align the destination buffer */
+ 	tst	r1, #0x07		/* Already quad aligned? */
+-	ldrnet	ip, [r0], #0x04
++	ldrtne	ip, [r0], #0x04
+ 	strne	ip, [r1], #0x04
+ 	subne	r2, r2, #0x04
+ 	stmfd	sp!, {r4-r9}		/* Free up some registers */
+@@ -179,7 +179,7 @@ EnterARM(copyinmsg)
+ 
+ .Lcopyin_w_lessthan128:
+ 	adds	r2, r2, #0x80		/* Adjust for extra sub */
+-	ldmeqfd	sp!, {r4-r9}
++	ldmiaeq	sp!, {r4-r9}
+ 	RETeq
+ 	subs	r2, r2, #0x20
+ 	blt	.Lcopyin_w_lessthan32
+@@ -204,7 +204,7 @@ EnterARM(copyinmsg)
+ 
+ .Lcopyin_w_lessthan32:
+ 	adds	r2, r2, #0x20		/* Adjust for extra sub */
+-	ldmeqfd	sp!, {r4-r9}
++	ldmiaeq	sp!, {r4-r9}
+ 	RETeq				/* Return now if done */
+ 
+ 	and	r4, r2, #0x18
+@@ -238,17 +238,17 @@ EnterARM(copyinmsg)
+ 
+ .Lcopyin_w_less_than8:
+ 	subs	r2, r2, #0x04
+-	ldrget	ip, [r0], #0x04
++	ldrtge	ip, [r0], #0x04
+ 	strge	ip, [r1], #0x04
+ 	RETeq				/* Return now if done */
+ 	addlt	r2, r2, #0x04
+ 	ldrbt	ip, [r0], #0x01
+ 	cmp	r2, #0x02
+-	ldrgebt	r2, [r0], #0x01
++	ldrbtge	r2, [r0], #0x01
+ 	strb	ip, [r1], #0x01
+-	ldrgtbt	ip, [r0]
+-	strgeb	r2, [r1], #0x01
+-	strgtb	ip, [r1]
++	ldrbtgt	ip, [r0]
++	strbge	r2, [r1], #0x01
++	strbgt	ip, [r1]
+ 	RET
+ 
+ /*
+@@ -303,7 +303,7 @@ EnterARM(copyinmsg)
+ 	bge	.Lcopyin_bad1_loop16
+ 
+ 	adds	r2, r2, #0x10
+-	ldmeqfd	sp!, {r4-r7}
++	ldmiaeq	sp!, {r4-r7}
+ 	RETeq				/* Return now if done */
+ 	subs	r2, r2, #0x04
+ 	sublt	r0, r0, #0x03
+@@ -364,7 +364,7 @@ EnterARM(copyinmsg)
+ 	bge	.Lcopyin_bad2_loop16
+ 
+ 	adds	r2, r2, #0x10
+-	ldmeqfd	sp!, {r4-r7}
++	ldmiaeq	sp!, {r4-r7}
+ 	RETeq				/* Return now if done */
+ 	subs	r2, r2, #0x04
+ 	sublt	r0, r0, #0x02
+@@ -425,7 +425,7 @@ EnterARM(copyinmsg)
+ 	bge	.Lcopyin_bad3_loop16
+ 
+ 	adds	r2, r2, #0x10
+-	ldmeqfd	sp!, {r4-r7}
++	ldmiaeq	sp!, {r4-r7}
+ 	RETeq				/* Return now if done */
+ 	subs	r2, r2, #0x04
+ 	sublt	r0, r0, #0x01
+@@ -496,8 +496,8 @@ EnterARM(copyoutmsg)
+     str     r11, [r10, TH_RECOVER]
+ 	mov r0, #0x0e
+ 	cmp	r3, #0x00
+-	ldmgtfd	sp!, {r4-r7}		/* r3 > 0 Restore r4-r7 */
+-	ldmltfd	sp!, {r4-r9}		/* r3 < 0 Restore r4-r9 */
++	ldmiagt	sp!, {r4-r7}		/* r3 > 0 Restore r4-r7 */
++	ldmialt	sp!, {r4-r9}		/* r3 < 0 Restore r4-r9 */
+ 	ldmfd	sp!, {r10-r11, pc}
+ 
+ .Lcopyout_guts:
+@@ -532,7 +532,7 @@ EnterARM(copyoutmsg)
+ 	tst	r0, #0x07		/* Already quad aligned? */
+ 	ldrne	ip, [r0], #0x04
+ 	subne	r2, r2, #0x04
+-	strnet	ip, [r1], #0x04
++	strtne	ip, [r1], #0x04
+ 	
+ 	stmfd	sp!, {r4-r9}		/* Free up some registers */
+ 	mov	r3, #-1			/* Signal restore r4-r9 */
+@@ -600,7 +600,7 @@ EnterARM(copyoutmsg)
+ 
+ .Lcopyout_w_lessthan128:
+ 	adds	r2, r2, #0x80		/* Adjust for extra sub */
+-	ldmeqfd	sp!, {r4-r9}
++	ldmiaeq	sp!, {r4-r9}
+ 	RETeq				/* Return now if done */
+ 	subs	r2, r2, #0x20
+ 	blt	.Lcopyout_w_lessthan32
+@@ -625,7 +625,7 @@ EnterARM(copyoutmsg)
+ 
+ .Lcopyout_w_lessthan32:
+ 	adds	r2, r2, #0x20		/* Adjust for extra sub */
+-	ldmeqfd	sp!, {r4-r9}
++	ldmiaeq	sp!, {r4-r9}
+ 	RETeq				/* Return now if done */
+ 
+ 	and	r4, r2, #0x18
+@@ -660,16 +660,16 @@ EnterARM(copyoutmsg)
+ .Lcopyout_w_less_than8:
+ 	subs	r2, r2, #0x04
+ 	ldrge	ip, [r0], #0x04
+-	strget	ip, [r1], #0x04
++	strtge	ip, [r1], #0x04
+ 	RETeq				/* Return now if done */
+ 	addlt	r2, r2, #0x04
+ 	ldrb	ip, [r0], #0x01
+ 	cmp	r2, #0x02
+-	ldrgeb	r2, [r0], #0x01
++	ldrbge	r2, [r0], #0x01
+ 	strbt	ip, [r1], #0x01
+-	ldrgtb	ip, [r0]
+-	strgebt	r2, [r1], #0x01
+-	strgtbt	ip, [r1]
++	ldrbgt	ip, [r0]
++	strbtge	r2, [r1], #0x01
++	strbtgt	ip, [r1]
+ 	RET
+ 
+ /*
+@@ -724,7 +724,7 @@ EnterARM(copyoutmsg)
+ 	bge	.Lcopyout_bad1_loop16
+ 
+ 	adds	r2, r2, #0x10
+-	ldmeqfd	sp!, {r4-r7}
++	ldmiaeq	sp!, {r4-r7}
+ 	RETeq				/* Return now if done */
+ 	subs	r2, r2, #0x04
+ 	sublt	r0, r0, #0x03
+@@ -785,7 +785,7 @@ EnterARM(copyoutmsg)
+ 	bge	.Lcopyout_bad2_loop16
+ 
+ 	adds	r2, r2, #0x10
+-	ldmeqfd	sp!, {r4-r7}
++	ldmiaeq	sp!, {r4-r7}
+ 	RETeq				/* Return now if done */
+ 	subs	r2, r2, #0x04
+ 	sublt	r0, r0, #0x02
+@@ -846,7 +846,7 @@ EnterARM(copyoutmsg)
+ 	bge	.Lcopyout_bad3_loop16
+ 
+ 	adds	r2, r2, #0x10
+-	ldmeqfd	sp!, {r4-r7}
++	ldmiaeq	sp!, {r4-r7}
+ 	RETeq				/* Return now if done */
+ 	subs	r2, r2, #0x04
+ 	sublt	r0, r0, #0x01
+@@ -1037,9 +1037,9 @@ copyio_kernel:
+ .Lcopyio_copy2:
+     subs    r2, r2, #2
+     ldrb    r3, [r0], #1
+-    ldrplb  r12, [r0], #1
++    ldrbpl  r12, [r0], #1
+     strb    r3, [r1], #1
+-    strplb  r12, [r1], #1
++    strbpl  r12, [r1], #1
+     bhi     .Lcopyio_copy2
+ .Lcopyio_exit:
+     movs    r0, #0
+diff --git a/xnu/osfmk/arm/ios7lab_fault_witness.c b/xnu/osfmk/arm/ios7lab_fault_witness.c
+index 859daa3..d7a37dd 100644
+--- a/xnu/osfmk/arm/ios7lab_fault_witness.c
++++ b/xnu/osfmk/arm/ios7lab_fault_witness.c
+@@ -20,7 +20,7 @@ extern int proc_exiting(leo_prefs_proc_t);
+ extern task_t proc_task(leo_prefs_proc_t);
+ extern int proc_pidversion(leo_prefs_proc_t);
+ #include "IOS7LeoPreferencesWait058.h"
+-#include "IOS7LeoThreadState061API.h"
++#include <kern/IOS7LeoThreadState061API.h>
+ 
+ #define IOS7LAB_COPY_NOT_ATTEMPTED 0xffffffffU
+ #define IOS7LAB_USER_TOP            0x40000000U
+diff --git a/xnu/osfmk/conf/Makefile.arm b/xnu/osfmk/conf/Makefile.arm
+index a6d9b9f..24750e4 100644
+--- a/xnu/osfmk/conf/Makefile.arm
++++ b/xnu/osfmk/conf/Makefile.arm
+@@ -8,7 +8,9 @@ export CFLAGS_DEVELOPMENTARM = -O0
+ export CFLAGS_DEBUGARM = -O0
+ export CFLAGS_PROFILEARM = -O0
+ 
++ifneq ($(UNAME_S),Linux)
+ bcopyinout.o_SFLAGS_ADD += -no-integrated-as
++endif
+ 
+ ifeq (-arch armv6,$(ARCH_FLAGS_ARM))
+ locore.o_SFLAGS_ADD  += -no-integrated-as
+diff --git a/xnu/osfmk/conf/Makefile.template b/xnu/osfmk/conf/Makefile.template
+index c39e844..c84f019 100644
+--- a/xnu/osfmk/conf/Makefile.template
++++ b/xnu/osfmk/conf/Makefile.template
+@@ -120,7 +120,7 @@ genassym.o: $(SOURCE_DIR)/$(COMPONENT)/$(GENASSYM_LOCATION)/genassym.c
+ 	$(_v)${KCC} $(subst -flto,,${CFLAGS}) -MD ${_HOST_EXTRA_CFLAGS} -S -o ${@} -c ${INCFLAGS} $<
+ 
+ assym.s: genassym.o
+-	$(_v)sed -e '/#DEFINITION#/!d' -e 's/^.*#DEFINITION#//' -e 's/\$$//' -e 'p' -e 's/#//2' -e 's/[^A-Za-z0-9_]*\([A-Za-z0-9_]*\)/ \1_NUM/2' genassym.o > ${@}
++	$(_v)sed -e '/[@#]DEFINITION#/!d' -e 's/^.*[@#]DEFINITION#//' -e 's/\$$//' -e 'p' -e 's/#//2' -e 's/[^A-Za-z0-9_]*\([A-Za-z0-9_]*\)/ \1_NUM/2' genassym.o > ${@} && test -s ${@}
+ 
+ ${SOBJS}: assym.s
+ 
+diff --git a/xnu/osfmk/kern/IOS7LeoThreadState061.h b/xnu/osfmk/kern/IOS7LeoThreadState061.h
+index 66af674..0f5902d 100644
+--- a/xnu/osfmk/kern/IOS7LeoThreadState061.h
++++ b/xnu/osfmk/kern/IOS7LeoThreadState061.h
+@@ -1,7 +1,7 @@
+ #ifndef IOS7LEO_THREADSTATE061_H
+ #define IOS7LEO_THREADSTATE061_H
+ #include "IOS7LeoThreadState061API.h"
+-#include "IOS7LeoPreferencesRPC060Shared.h"
++#include <ipc/IOS7LeoPreferencesRPC060Shared.h>
+ /* Single-CPU scalar publication only. No target pointer is dereferenced by
+  * the consumer; no new locks, reference, stack read, allocation or I/O. The
+  * active original get_state invocation owns the target's normal MIG ref. */
+diff --git a/xnu/osfmk/kern/ipc_mig.c b/xnu/osfmk/kern/ipc_mig.c
+index b2daae0..a0cab7e 100644
+--- a/xnu/osfmk/kern/ipc_mig.c
++++ b/xnu/osfmk/kern/ipc_mig.c
+@@ -233,6 +233,24 @@ mach_msg_rpc_from_kernel(
+ 
+ #endif /* IKM_SUPPORT_LEGACY */
+ 
++void
++mach_msg_destroy_from_kernel(mach_msg_header_t *msg);
++
++void
++mach_msg_destroy_from_kernel(mach_msg_header_t *msg)
++{
++	ipc_kmsg_t kmsg;
++
++	if (!msg)
++		return;
++	if (ipc_kmsg_get_from_kernel(msg, msg->msgh_size, &kmsg) == MACH_MSG_SUCCESS) {
++		if (ipc_kmsg_copyin_from_kernel(kmsg) == MACH_MSG_SUCCESS)
++			ipc_kmsg_destroy(kmsg);
++		else
++			ipc_kmsg_free(kmsg);
++	}
++}
++
+ mach_msg_return_t
+ mach_msg_rpc_from_kernel_proper(
+ 	mach_msg_header_t	*msg,
+diff --git a/xnu/osfmk/vm/vm_pageout.c b/xnu/osfmk/vm/vm_pageout.c
+index 2218cd4..66aea52 100644
+--- a/xnu/osfmk/vm/vm_pageout.c
++++ b/xnu/osfmk/vm/vm_pageout.c
+@@ -3026,7 +3026,7 @@ uint32_t vm_pageout_considered_page_last = 0;
+  * called once per-second via "compute_averages"
+  */
+ void
+-compute_pageout_gc_throttle()
++compute_pageout_gc_throttle(void *arg __unused)
+ {
+ 	if (vm_pageout_considered_page != vm_pageout_considered_page_last) {
+ 

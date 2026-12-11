@@ -1,0 +1,26 @@
+# Boot images, rootfs images, and Apple firmware archives
+*.img
+*.hfs
+*.hfsx
+*.dmg
+*.ipsw
+*.7z
+*.gz
+*.lz4
+*.lz4raw
+*.zip
+
+# Built kernel binaries
+kernel/mach.development.*
+kernel/mach_kernel*
+
+# Build / test / runtime artifacts
+__pycache__/
+*.py[cod]
+*.o
+*.elf
+*.bin
+*.log
+*.full
+*.tmp
+.DS_Store
