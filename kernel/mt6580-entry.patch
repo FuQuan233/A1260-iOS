@@ -3179,7 +3179,7 @@ index 0000000..dd8ba53
 +
 +#endif
 diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabDisplay.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabDisplay.cpp
-index 8c54055..46c43f1 100644
+index 8c54055..5d9a442 100644
 --- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabDisplay.cpp
 +++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabDisplay.cpp
 @@ -7,6 +7,10 @@
@@ -3595,7 +3595,226 @@ index 8c54055..46c43f1 100644
      IOLog("IOS7LAB surface open type=%u\n", (unsigned int)type);
      if (type != 0 || !handler) return kIOReturnBadArgument;
      *handler = 0;
-@@ -821,11 +1067,23 @@ void IOS7LabFramebufferClient::emitVsync(IOTimerEventSource *sender)
+@@ -743,6 +989,218 @@ public:
+         IOExternalMethodDispatch *dispatch = 0, OSObject *target = 0, void *reference = 0);
+ };
+ 
++/* MT6580 physical LCD Backlight PWM (DISP_PWM @ 0x1100f000, GPIO 66 mode 1,
++ * TOPCKGEN 0x10000020 bit 0). Verified against mt6580-wt6580-we-n-drm.dts
++ * and drivers/pwm/pwm-mtk-disp.c (mt6580_pwm_data). */
++static volatile uint32_t *g_mt6580_pwm = 0;
++static volatile uint32_t *g_mt6580_pwm_clk = 0;
++static volatile uint32_t *g_mt6580_pwm_gpio = 0;
++static uint32_t g_mt6580_pwm_period = 1023U;
++static uint32_t g_mt6580_pwm_clkdiv = 0U;
++static unsigned g_mt6580_bl_level = 192U;
++static unsigned g_mt6580_bl_saved = 192U;
++static bool g_mt6580_bl_power = true;
++
++extern "C" {
++volatile unsigned int a1260_bl_level = 192U;
++void a1260_mt6580_set_backlight(unsigned level);
++void a1260_mt6580_backlight_power(int on);
++}
++
++static void a1260_mt6580_backlight_hw_init(void)
++{
++    if (g_mt6580_pwm)
++        return;
++    IOMemoryDescriptor *pwmDesc = IOMemoryDescriptor::withPhysicalAddress(0x1100f000, 4096, kIODirectionInOut);
++    IOMemoryDescriptor *clkDesc = IOMemoryDescriptor::withPhysicalAddress(0x10000000, 4096, kIODirectionInOut);
++    IOMemoryDescriptor *gpioDesc = IOMemoryDescriptor::withPhysicalAddress(0x10005000, 4096, kIODirectionInOut);
++    IOMemoryMap *pwmMap = pwmDesc ? pwmDesc->map(kIOMapInhibitCache) : 0;
++    IOMemoryMap *clkMap = clkDesc ? clkDesc->map(kIOMapInhibitCache) : 0;
++    IOMemoryMap *gpioMap = gpioDesc ? gpioDesc->map(kIOMapInhibitCache) : 0;
++    if (!pwmMap || !clkMap || !gpioMap ||
++        !pwmMap->getAddress() || !clkMap->getAddress() || !gpioMap->getAddress()) {
++        kprintf("A1260 BL: failed to map DISP_PWM registers\n");
++        return;
++    }
++    g_mt6580_pwm = (volatile uint32_t *)pwmMap->getAddress();
++    g_mt6580_pwm_clk = (volatile uint32_t *)clkMap->getAddress();
++    g_mt6580_pwm_gpio = (volatile uint32_t *)gpioMap->getAddress();
++
++    /* Enable CLK_MT6580_TOP_DISP_PWM (0x10000020 bit 0 clear-to-enable) */
++    g_mt6580_pwm_clk[0x20 / 4] &= ~1U;
++    __sync_synchronize();
++
++    /* Pinmux GPIO 66 -> mode 1 (DISP_PWM) */
++    unsigned idx = (0x54U + (66U / 8U) * 0x10U) / 4U;
++    unsigned shift = (66U % 8U) * 4U;
++    uint32_t gv = g_mt6580_pwm_gpio[idx];
++    g_mt6580_pwm_gpio[idx] = (gv & ~(0xfU << shift)) | (1U << shift);
++    __sync_synchronize();
++
++    /* Read LK's active DISP_PWM timing (expected ~25.4 kHz: clkdiv=0, period=1023) */
++    uint32_t en = g_mt6580_pwm[0x00 / 4];
++    uint32_t con0 = g_mt6580_pwm[0x10 / 4];
++    uint32_t con1 = g_mt6580_pwm[0x14 / 4];
++    uint32_t lk_div = (con0 >> 16) & 0x3ffU;
++    uint32_t lk_per = con1 & 0xfffU;
++    uint32_t lk_hi = (con1 >> 16) & 0x1fffU;
++    if (lk_per >= 63U && lk_per <= 4095U) {
++        g_mt6580_pwm_clkdiv = lk_div;
++        g_mt6580_pwm_period = lk_per;
++    }
++    if (lk_per > 0 && lk_hi <= lk_per + 1U) {
++        unsigned est = (lk_hi * 255U) / (lk_per + 1U);
++        if (est > 0 && est <= 255U) {
++            g_mt6580_bl_level = est;
++            g_mt6580_bl_saved = est;
++            a1260_bl_level = est;
++        }
++    }
++    kprintf("A1260 BL: DISP_PWM online en=0x%x con0=0x%x con1=0x%x (div=%u per=%u hi=%u est=%u)\n",
++            (unsigned)en, (unsigned)con0, (unsigned)con1,
++            (unsigned)g_mt6580_pwm_clkdiv, (unsigned)g_mt6580_pwm_period,
++            (unsigned)lk_hi, g_mt6580_bl_level);
++}
++
++extern "C" void a1260_mt6580_set_backlight(unsigned level)
++{
++    if (!g_mt6580_pwm)
++        return;
++    if (level > 255U)
++        level = 255U;
++    g_mt6580_bl_level = level;
++    a1260_bl_level = level;
++    if (level > 0U)
++        g_mt6580_bl_saved = level;
++
++    /* Ensure DISP_PWM clock enabled & direct update mode (BLS_DEBUG 0x20 = 3) */
++    g_mt6580_pwm_clk[0x20 / 4] &= ~1U;
++    __sync_synchronize();
++    g_mt6580_pwm[0x20 / 4] |= 0x3U;
++    __sync_synchronize();
++
++    if (level == 0U) {
++        /* Exact MT6580 zero-width shutdown sequence from pwm-mtk-disp.c */
++        uint32_t con1 = (g_mt6580_pwm[0x14 / 4] & ~0x1fff0000U) | (1U << 16);
++        g_mt6580_pwm[0x14 / 4] = con1;
++        __sync_synchronize();
++        g_mt6580_pwm[0x00 / 4] &= ~1U;
++        __sync_synchronize();
++        (void)g_mt6580_pwm[0x00 / 4];
++        return;
++    }
++
++    uint32_t per = g_mt6580_pwm_period;
++    uint32_t hi = (level * (per + 1U) + 127U) / 255U;
++    if (hi < 1U) hi = 1U;
++    if (hi > per + 1U) hi = per + 1U;
++    uint32_t con0 = (g_mt6580_pwm[0x10 / 4] & ~(0x3ffU << 16)) | ((g_mt6580_pwm_clkdiv & 0x3ffU) << 16);
++    uint32_t con1 = (g_mt6580_pwm[0x14 / 4] & ~0x1fff0fffU) | (per & 0xfffU) | ((hi & 0x1fffU) << 16);
++    g_mt6580_pwm[0x10 / 4] = con0;
++    g_mt6580_pwm[0x14 / 4] = con1;
++    __sync_synchronize();
++    g_mt6580_pwm[0x00 / 4] |= 1U;
++    __sync_synchronize();
++}
++
++extern "C" void a1260_mt6580_backlight_power(int on)
++{
++    bool want = (on != 0);
++    if (want == g_mt6580_bl_power)
++        return;
++    g_mt6580_bl_power = want;
++    if (!want) {
++        a1260_mt6580_set_backlight(0U);
++    } else {
++        unsigned restore = g_mt6580_bl_saved ? g_mt6580_bl_saved : 192U;
++        a1260_mt6580_set_backlight(restore);
++    }
++}
++
++/* Native iOS 6.1.3 backlight control service matched by backboardd via
++ * IOPropertyMatch { "backlight-control": true } + IODisplayParameters. */
++class AppleARMBacklight : public IOService {
++    OSDeclareDefaultStructors(AppleARMBacklight);
++    unsigned propLogs;
++    void updateBrightnessProperty(unsigned val);
++public:
++    virtual bool start(IOService *provider);
++    virtual IOReturn setProperties(OSObject *properties);
++};
++
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++void AppleARMBacklight::updateBrightnessProperty(unsigned val)
++{
++    setProperty("backlight-level", (unsigned long long)val, 32);
++    OSDictionary *params = OSDictionary::withCapacity(2);
++    OSDictionary *br = OSDictionary::withCapacity(3);
++    OSNumber *nMin = OSNumber::withNumber((unsigned long long)0, 32);
++    OSNumber *nMax = OSNumber::withNumber((unsigned long long)255, 32);
++    OSNumber *nVal = OSNumber::withNumber((unsigned long long)val, 32);
++    if (params && br && nMin && nMax && nVal) {
++        br->setObject("min", nMin);
++        br->setObject("max", nMax);
++        br->setObject("value", nVal);
++        params->setObject("brightness", br);
++        setProperty("IODisplayParameters", params);
++    }
++    if (nMin) nMin->release();
++    if (nMax) nMax->release();
++    if (nVal) nVal->release();
++    if (br) br->release();
++    if (params) params->release();
++}
++
++bool AppleARMBacklight::start(IOService *provider)
++{
++    if (!IOService::start(provider))
++        return false;
++    propLogs = 0;
++    setName("AppleARMBacklight");
++    setProperty("backlight-control", true);
++    updateBrightnessProperty(g_mt6580_bl_level);
++    return true;
++}
++
++IOReturn AppleARMBacklight::setProperties(OSObject *properties)
++{
++    OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
++    if (!dict)
++        return kIOReturnBadArgument;
++    OSObject *brObj = dict->getObject("brightness");
++    if (!brObj)
++        brObj = dict->getObject("backlight-level");
++    if (!brObj) {
++        OSDictionary *dp = OSDynamicCast(OSDictionary, dict->getObject("IODisplayParameters"));
++        if (dp)
++            brObj = dp->getObject("brightness");
++    }
++    OSNumber *num = OSDynamicCast(OSNumber, brObj);
++    if (!num) {
++        OSDictionary *brDict = OSDynamicCast(OSDictionary, brObj);
++        if (brDict)
++            num = OSDynamicCast(OSNumber, brDict->getObject("value"));
++    }
++    if (num) {
++        unsigned val = (unsigned)num->unsigned32BitValue();
++        if (val > 255U && val <= 1024U)
++            val = (val * 255U) / 1024U;
++        else if (val > 1024U)
++            val = (val >> 8) & 0xffU;
++        if (propLogs++ < 24)
++            kprintf("A1260 BL: iOS set brightness raw=%u -> pwm=%u\n",
++                    (unsigned)num->unsigned32BitValue(), val);
++        g_mt6580_bl_power = (val > 0U);
++        a1260_mt6580_set_backlight(val);
++        updateBrightnessProperty(val);
++        return kIOReturnSuccess;
++    }
++    if (propLogs++ < 16)
++        kprintf("A1260 BL: setProperties unhandled count=%u\n", (unsigned)dict->getCount());
++    return kIOReturnSuccess;
++}
++
+ class IOMobileFramebuffer : public IOService {
+     OSDeclareDefaultStructors(IOMobileFramebuffer);
+ public:
+@@ -821,11 +1279,23 @@ void IOS7LabFramebufferClient::emitVsync(IOTimerEventSource *sender)
          IOLockUnlock(transactionLock);
          return;
      }
@@ -3621,7 +3840,7 @@ index 8c54055..46c43f1 100644
      static unsigned int logs;
      if (logs++ < 24)
          IOLog("IOS7LAB vsync notification count=%llu result=%x now=%llu interval=%llu\n",
-@@ -857,6 +1115,8 @@ IOReturn IOS7LabFramebufferClient::registerNotificationPort(mach_port_t port,
+@@ -857,6 +1327,8 @@ IOReturn IOS7LabFramebufferClient::registerNotificationPort(mach_port_t port,
      vsyncPort = port;
      IOLockUnlock(transactionLock);
      if (oldPort) releaseNotificationPort(oldPort);
@@ -3630,7 +3849,7 @@ index 8c54055..46c43f1 100644
      IOLog("IOS7LAB framebuffer notification-port type=0 port=%x refcon=%llx\n",
            port, refCon);
      return kIOReturnSuccess;
-@@ -966,8 +1226,163 @@ IOReturn IOS7LabFramebufferClient::externalMethod(uint32_t selector,
+@@ -966,8 +1438,172 @@ IOReturn IOS7LabFramebufferClient::externalMethod(uint32_t selector,
          IOLog("IOS7LAB framebuffer method=%u scalar-in=%u struct-in=%u scalar-out=%u struct-out=%u\n",
                selector, args->scalarInputCount, args->structureInputSize,
                args->scalarOutputCount, args->structureOutputSize);
@@ -3767,8 +3986,17 @@ index 8c54055..46c43f1 100644
 +            args->scalarOutput[0] = 0;
 +            return kIOReturnSuccess;
 +        }
-+        if (selector == 12 || selector == 17 || selector == 19 || selector == 22 || selector == 33) {
-+            /* iOS 6.1.3 RequestPowerChange(12), SetGammaTable(17),
++        if (selector == 12) {
++            /* iOS 6.1.3 RequestPowerChange(12): 0=display sleep/blank, non-zero=wake */
++            if (args->scalarInput && args->scalarInputCount >= 1) {
++                unsigned pwr = (unsigned)args->scalarInput[0];
++                kprintf("A1260 display: RequestPowerChange(%u)\n", pwr);
++                a1260_mt6580_backlight_power(pwr != 0U);
++            }
++            return kIOReturnSuccess;
++        }
++        if (selector == 17 || selector == 19 || selector == 22 || selector == 33) {
++            /* iOS 6.1.3 SetGammaTable(17),
 +             * SetWhiteOnBlackMode(19), SetDisplayDevice(22), SetParameter/Mode(33). */
 +            return kIOReturnSuccess;
 +        }
@@ -3794,7 +4022,7 @@ index 8c54055..46c43f1 100644
      if (selector == 5) {
          /* Original SwapEnd submits 0x138 bytes beginning at handle+0x10;
           * SwapBegin's ID at handle+0x28 therefore occupies offset0x18.
-@@ -1125,37 +1540,44 @@ IOReturn IOS7LabFramebufferClient::externalMethod(uint32_t selector,
+@@ -1125,37 +1761,44 @@ IOReturn IOS7LabFramebufferClient::externalMethod(uint32_t selector,
                enable ? "enabled" : "disabled", vsyncCallback, vsyncRefcon);
          return kIOReturnSuccess;
      }
@@ -3866,7 +4094,7 @@ index 8c54055..46c43f1 100644
      return kIOReturnUnsupported;
  }
  
-@@ -1163,48 +1585,344 @@ IOReturn IOMobileFramebuffer::newUserClient(task_t task, void *security, UInt32
+@@ -1163,48 +1806,344 @@ IOReturn IOMobileFramebuffer::newUserClient(task_t task, void *security, UInt32
      OSDictionary *properties, IOUserClient **handler)
  {
      static unsigned int logs;
@@ -4216,7 +4444,7 @@ index 8c54055..46c43f1 100644
              IOLog("IOS7LAB IOSurfaceRoot primary CPU backing published\n");
          } else if (attached) surfaces->detach(platform);
          surfaces->release();
-@@ -1214,8 +1932,13 @@ void ios7lab_register_display(IOService *platform)
+@@ -1214,8 +2153,13 @@ void ios7lab_register_display(IOService *platform)
          if (display) display->release();
          return;
      }
@@ -4232,22 +4460,34 @@ index 8c54055..46c43f1 100644
      if (!display->attach(platform)) {
          display->release();
          return;
-@@ -1226,6 +1949,10 @@ void ios7lab_register_display(IOService *platform)
+@@ -1226,6 +2170,22 @@ void ios7lab_register_display(IOService *platform)
          return;
      }
      display->registerService();
-+    if (PE_mt6580_selected())
++    if (PE_mt6580_selected()) {
 +        kprintf("A1260 display: AppleCLCD (IOMobileFramebuffer) published %lux%lu row=%lu fb=%lx\n",
 +                PE_state.video.v_width, PE_state.video.v_height,
 +                PE_state.video.v_rowBytes, PE_state.video.v_baseAddr);
++        a1260_mt6580_backlight_hw_init();
++        AppleARMBacklight *bl = new AppleARMBacklight;
++        if (bl && bl->init() && bl->attach(platform)) {
++            if (bl->start(platform)) {
++                bl->registerService();
++                kprintf("A1260 BL: AppleARMBacklight published (backlight-control=true)\n");
++            } else {
++                bl->detach(platform);
++            }
++        }
++        if (bl) bl->release();
++    }
      IOLog("IOS7LAB framebuffer discovery service registered: actual %lux%lu rowbytes=%lu depth=%lu; surfaces pending\n",
            PE_state.video.v_width, PE_state.video.v_height,
            PE_state.video.v_rowBytes, PE_state.video.v_depth);
 diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabHIDTouch.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabHIDTouch.cpp
-index 961841b..3ef0f86 100644
+index 961841b..863d11f 100644
 --- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabHIDTouch.cpp
 +++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabHIDTouch.cpp
-@@ -23,6 +23,12 @@ extern "C" {
+@@ -23,6 +23,20 @@ extern "C" {
  #include <pexpert/pexpert.h>
  #include <mach/mach_time.h>
  extern int proc_selfpid(void);
@@ -4257,22 +4497,30 @@ index 961841b..3ef0f86 100644
 +volatile unsigned int a1260_touch_seq = 0;
 +volatile unsigned int a1260_touch_err = 0;
 +volatile unsigned int a1260_touch_reader = 0;
++volatile unsigned int a1260_aw9523_id = 0;
++volatile unsigned int a1260_aw9106_id = 0;
++volatile unsigned int a1260_key_events = 0;
++static volatile uint32_t a1260_led_pending = 0; /* bit 31 = pending, bits 23:16=R, 15:8=G, 7:0=B */
++void a1260_mt6580_set_led(uint8_t r, uint8_t g, uint8_t b)
++{
++    a1260_led_pending = 0x80000000U | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
++}
  }
  
  #if BOARD_CONFIG_ARMPBA8
-@@ -42,8 +48,10 @@ class IOHIDEventService : public IOService {
+@@ -42,8 +56,10 @@ class IOHIDEventService : public IOService {
      OSDeclareDefaultStructors(IOHIDEventService)
      IOMemoryDescriptor *device,*queueMemory;
      IOMemoryMap *mapping;
-+    IOMemoryDescriptor *clkDev,*pwrapDev,*gpioDev;
-+    IOMemoryMap *clkMap,*pwrapMap,*gpioMap;
++    IOMemoryDescriptor *clkDev,*pwrapDev,*gpioDev,*i2c2Dev;
++    IOMemoryMap *clkMap,*pwrapMap,*gpioMap,*i2c2Map;
      IOLock *lock;
 -    volatile uint32_t *registers;
-+    volatile uint32_t *registers,*clkRegs,*pwrapRegs,*gpioRegs;
++    volatile uint32_t *registers,*clkRegs,*pwrapRegs,*gpioRegs,*i2c2Regs;
      IOWorkLoop *loop;
      IOTimerEventSource *timer;
      IOS7LabHIDQueue *queue;
-@@ -52,9 +60,22 @@ class IOHIDEventService : public IOService {
+@@ -52,9 +68,31 @@ class IOHIDEventService : public IOService {
      IOS7LabPS2PollState pollState;
      unsigned packetLogs;
      IOS7LabHIDPacket pendingPacket,lastPacket;
@@ -4280,6 +4528,9 @@ index 961841b..3ef0f86 100644
 -    unsigned emitted,queueErrors,observedHead,readerProgress;
 +    IOS6LabHIDPacket pendingPacket6,lastPacket6;
 +    bool mt6580Mode,opened,pending,previousDown,lastValid;
++    bool aw9523Ready,aw9106Ready;
++    uint16_t aw9523Prev;
++    uint8_t aw9106Prev;
 +    unsigned mt6580HwState;
 +    uint32_t lastTouchX,lastTouchY;
 +    unsigned emitted,queueErrors,observedHead,readerProgress,i2cErrors,touchSeq;
@@ -4290,22 +4541,30 @@ index 961841b..3ef0f86 100644
 +    void mt6580GpioSetMode(unsigned pin, uint32_t mode);
 +    void mt6580GpioSetDir(unsigned pin, bool output);
 +    void mt6580GpioSetOut(unsigned pin, bool high);
++    void mt6580I2cResetBus(volatile uint32_t *bus);
++    bool mt6580I2cReadBus(volatile uint32_t *bus, uint8_t addr7, uint8_t reg, uint8_t *buf, unsigned len);
++    bool mt6580I2cWriteBus(volatile uint32_t *bus, uint8_t addr7, uint8_t reg, const uint8_t *buf, unsigned len);
++    bool mt6580I2cWriteReg(volatile uint32_t *bus, uint8_t addr7, uint8_t reg, uint8_t val);
 +    void mt6580I2cReset(void);
 +    bool mt6580I2cReadRegs(uint8_t addr7, uint8_t reg, uint8_t *buf, unsigned len);
++    void mt6580EmitKey(uint16_t page, uint16_t usage, bool down, const char *name);
++    void mt6580PollExtenders(void);
 +    bool startMt6580(void);
 +    void pollMt6580(void);
      static void tick(OSObject *owner,IOTimerEventSource *source);
      void poll(void);
  public:
-@@ -91,10 +112,145 @@ OSDefineMetaClassAndStructors(IOS7LabHIDTouchClient,IOUserClient)
+@@ -91,10 +129,193 @@ OSDefineMetaClassAndStructors(IOS7LabHIDTouchClient,IOUserClient)
  bool IOHIDEventService::init(OSDictionary *dictionary)
  {
      if(!IOService::init(dictionary))return false;
 -    device=queueMemory=0;mapping=0;lock=0;registers=0;loop=0;timer=0;queue=0;consumer=0;
 -    opened=pending=previousDown=lastValid=false;emitted=queueErrors=observedHead=readerProgress=0;
-+    device=queueMemory=0;mapping=0;clkDev=pwrapDev=gpioDev=0;clkMap=pwrapMap=gpioMap=0;
-+    lock=0;registers=clkRegs=pwrapRegs=gpioRegs=0;loop=0;timer=0;queue=0;consumer=0;
++    device=queueMemory=0;mapping=0;clkDev=pwrapDev=gpioDev=i2c2Dev=0;clkMap=pwrapMap=gpioMap=i2c2Map=0;
++    lock=0;registers=clkRegs=pwrapRegs=gpioRegs=i2c2Regs=0;loop=0;timer=0;queue=0;consumer=0;
 +    mt6580Mode=opened=pending=previousDown=lastValid=false;
++    aw9523Ready=aw9106Ready=false;
++    aw9523Prev=0;aw9106Prev=0;
 +    mt6580HwState=0;
 +    lastTouchX=240;lastTouchY=400;
 +    emitted=queueErrors=observedHead=readerProgress=i2cErrors=touchSeq=0;
@@ -4378,50 +4637,93 @@ index 961841b..3ef0f86 100644
 +    gpioRegs[idx]=v;
 +    __sync_synchronize();
 +}
-+void IOHIDEventService::mt6580I2cReset(void)
++void IOHIDEventService::mt6580I2cResetBus(volatile uint32_t *bus)
 +{
-+    registers[0x50/4]=1U;__sync_synchronize();IODelay(20);
-+    registers[0x54/4]=0U;
-+    registers[0x40/4]=3U;
-+    registers[0x28/4]=0x8001U;
-+    registers[0x20/4]=0x0126U;
-+    registers[0x1c/4]=2U;
-+    registers[0x08/4]=0U;
-+    registers[0x0c/4]=0xffffU;
-+    registers[0x38/4]=1U;
++    if(!bus)return;
++    bus[0x50/4]=1U;__sync_synchronize();IODelay(20);
++    bus[0x54/4]=0U;
++    bus[0x40/4]=3U;
++    bus[0x28/4]=0x8001U;
++    bus[0x20/4]=0x0126U;
++    bus[0x1c/4]=2U;
++    bus[0x08/4]=0U;
++    bus[0x0c/4]=0xffffU;
++    bus[0x38/4]=1U;
 +    __sync_synchronize();
 +}
-+bool IOHIDEventService::mt6580I2cReadRegs(uint8_t addr7, uint8_t reg, uint8_t *buf, unsigned len)
++void IOHIDEventService::mt6580I2cReset(void)
 +{
-+    if(!registers || !buf || len==0 || len>8)return false;
-+    registers[0x38/4]=1U;
-+    registers[0x0c/4]=0xffffU;
-+    registers[0x10/4]=0x7aU;
-+    registers[0x04/4]=((uint32_t)addr7)<<1;
-+    registers[0x14/4]=1U;
-+    registers[0x6c/4]=len;
-+    registers[0x18/4]=2U;
-+    registers[0x00/4]=reg;
++    mt6580I2cResetBus(registers);
++}
++bool IOHIDEventService::mt6580I2cReadBus(volatile uint32_t *bus, uint8_t addr7, uint8_t reg, uint8_t *buf, unsigned len)
++{
++    if(!bus || !buf || len==0 || len>8)return false;
++    bus[0x38/4]=1U;
++    bus[0x0c/4]=0xffffU;
++    bus[0x10/4]=0x7aU;
++    bus[0x04/4]=((uint32_t)addr7)<<1;
++    bus[0x14/4]=1U;
++    bus[0x6c/4]=len;
++    bus[0x18/4]=2U;
++    bus[0x00/4]=reg;
 +    __sync_synchronize();
-+    registers[0x24/4]=1U;
++    bus[0x24/4]=1U;
 +    __sync_synchronize();
 +    uint32_t stat=0;
 +    for(unsigned i=0;i<500;++i){
-+        stat=registers[0x0c/4];
++        stat=bus[0x0c/4];
 +        if(stat)break;
 +        IODelay(10);
 +    }
-+    if(stat)registers[0x0c/4]=stat;
++    if(stat)bus[0x0c/4]=stat;
 +    if((stat&0x0eU) || !(stat&1U)){
-+        a1260_touch_err=i2cErrors+1;
-+        if(i2cErrors++<8)
-+            kprintf("IOS7LAB FT6336U I2C1 err stat=0x%x reg=0x%02x\n",(unsigned)stat,(unsigned)reg);
-+        mt6580I2cReset();
++        if(bus==registers){
++            a1260_touch_err=i2cErrors+1;
++            if(i2cErrors++<8)
++                kprintf("IOS7LAB I2C1 rd err addr=0x%02x stat=0x%x reg=0x%02x\n",(unsigned)addr7,(unsigned)stat,(unsigned)reg);
++        }
++        mt6580I2cResetBus(bus);
 +        return false;
 +    }
 +    for(unsigned i=0;i<len;++i)
-+        buf[i]=(uint8_t)(registers[0x00/4]&0xffU);
++        buf[i]=(uint8_t)(bus[0x00/4]&0xffU);
 +    return true;
++}
++bool IOHIDEventService::mt6580I2cWriteBus(volatile uint32_t *bus, uint8_t addr7, uint8_t reg, const uint8_t *buf, unsigned len)
++{
++    if(!bus || len>7)return false;
++    bus[0x38/4]=1U;
++    bus[0x0c/4]=0xffffU;
++    bus[0x10/4]=0x28U; /* ACKERR_DET_EN | CLK_EXT_EN (pure write, no RS/DIR_CHANGE) */
++    bus[0x04/4]=((uint32_t)addr7)<<1;
++    bus[0x14/4]=1U+len;
++    bus[0x18/4]=1U;
++    bus[0x00/4]=reg;
++    for(unsigned i=0;i<len;++i)
++        bus[0x00/4]=buf[i];
++    __sync_synchronize();
++    bus[0x24/4]=1U;
++    __sync_synchronize();
++    uint32_t stat=0;
++    for(unsigned i=0;i<500;++i){
++        stat=bus[0x0c/4];
++        if(stat)break;
++        IODelay(10);
++    }
++    if(stat)bus[0x0c/4]=stat;
++    if((stat&0x0eU) || !(stat&1U)){
++        mt6580I2cResetBus(bus);
++        return false;
++    }
++    return true;
++}
++bool IOHIDEventService::mt6580I2cWriteReg(volatile uint32_t *bus, uint8_t addr7, uint8_t reg, uint8_t val)
++{
++    return mt6580I2cWriteBus(bus,addr7,reg,&val,1U);
++}
++bool IOHIDEventService::mt6580I2cReadRegs(uint8_t addr7, uint8_t reg, uint8_t *buf, unsigned len)
++{
++    return mt6580I2cReadBus(registers,addr7,reg,buf,len);
 +}
 +bool IOHIDEventService::startMt6580(void)
 +{
@@ -4429,10 +4731,12 @@ index 961841b..3ef0f86 100644
 +    pwrapDev=IOMemoryDescriptor::withPhysicalAddress(0x1000f000,4096,kIODirectionInOut);
 +    gpioDev=IOMemoryDescriptor::withPhysicalAddress(0x10005000,4096,kIODirectionInOut);
 +    device=IOMemoryDescriptor::withPhysicalAddress(0x1100a000,4096,kIODirectionInOut);
++    i2c2Dev=IOMemoryDescriptor::withPhysicalAddress(0x1100b000,4096,kIODirectionInOut);
 +    clkMap=clkDev?clkDev->map(kIOMapInhibitCache):0;
 +    pwrapMap=pwrapDev?pwrapDev->map(kIOMapInhibitCache):0;
 +    gpioMap=gpioDev?gpioDev->map(kIOMapInhibitCache):0;
 +    mapping=device?device->map(kIOMapInhibitCache):0;
++    i2c2Map=i2c2Dev?i2c2Dev->map(kIOMapInhibitCache):0;
 +    if(!clkMap||!pwrapMap||!gpioMap||!mapping||
 +       !clkMap->getAddress()||!pwrapMap->getAddress()||!gpioMap->getAddress()||!mapping->getAddress())
 +        return false;
@@ -4440,12 +4744,13 @@ index 961841b..3ef0f86 100644
 +    pwrapRegs=(volatile uint32_t *)pwrapMap->getAddress();
 +    gpioRegs=(volatile uint32_t *)gpioMap->getAddress();
 +    registers=(volatile uint32_t *)mapping->getAddress();
++    i2c2Regs=(i2c2Map && i2c2Map->getAddress())?(volatile uint32_t *)i2c2Map->getAddress():0;
 +    mt6580HwState=0;
 +    mt6580Mode=true;
      return true;
  }
  bool IOHIDEventService::sendCommand(uint8_t value)
-@@ -115,33 +271,51 @@ bool IOHIDEventService::start(IOService *provider)
+@@ -115,33 +336,60 @@ bool IOHIDEventService::start(IOService *provider)
      lock=IOLockAlloc();queue=new IOS7LabHIDQueue;
      if(!lock || !queue || !queue->initWithCapacity(4096))return false;
      queueMemory=queue->getMemoryDescriptor();
@@ -4501,6 +4806,7 @@ index 961841b..3ef0f86 100644
 +    pairs->setObject(pair);
 +    page->release();usage->release();pair->release();
 +    if(mt6580Mode){
++        /* Consumer Control (Home, Power, Volume Up/Down) */
 +        OSDictionary *cpair=OSDictionary::withCapacity(2);
 +        OSNumber *cpage=OSNumber::withNumber(12,32),*cusage=OSNumber::withNumber(1,32);
 +        if(cpair && cpage && cusage){
@@ -4508,13 +4814,21 @@ index 961841b..3ef0f86 100644
 +            pairs->setObject(cpair);
 +        }
 +        if(cpage)cpage->release();if(cusage)cusage->release();if(cpair)cpair->release();
++        /* Generic Desktop Keyboard (Remote D-pad, Enter, Back, Menu, F1-F8) */
++        OSDictionary *kpair=OSDictionary::withCapacity(2);
++        OSNumber *kpage=OSNumber::withNumber(1,32),*kusage=OSNumber::withNumber(6,32);
++        if(kpair && kpage && kusage){
++            kpair->setObject("DeviceUsagePage",kpage);kpair->setObject("DeviceUsage",kusage);
++            pairs->setObject(kpair);
++        }
++        if(kpage)kpage->release();if(kusage)kusage->release();if(kpair)kpair->release();
 +    }
 +    setProperty("DeviceUsagePairs",pairs);
 +    pairs->release();
      OSDictionary *plugins=OSDictionary::withCapacity(4);
      /* Original iOS7 IOCFPlugIn unconditionally prepends /System/Library/Extensions/. */
      OSString *path=OSString::withCString("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin");
-@@ -152,8 +326,9 @@ bool IOHIDEventService::start(IOService *provider)
+@@ -152,8 +400,9 @@ bool IOHIDEventService::start(IOService *provider)
      plugins->setObject("0516B563-B15B-11DA-96EB-0014519758EF",path);
      plugins->setObject("40A57A4E-26A0-11D8-9295-000A958A2C78",path);
      setProperty("IOCFPlugInTypes",plugins);path->release();plugins->release();
@@ -4526,7 +4840,7 @@ index 961841b..3ef0f86 100644
      return true;
  }
  void IOHIDEventService::free(void)
-@@ -161,19 +336,175 @@ void IOHIDEventService::free(void)
+@@ -161,19 +410,296 @@ void IOHIDEventService::free(void)
      if(timer)timer->cancelTimeout();
      if(loop&&timer)loop->removeEventSource(timer);
      if(timer)timer->release();if(loop)loop->release();
@@ -4536,6 +4850,7 @@ index 961841b..3ef0f86 100644
 +    if(clkMap)clkMap->release();if(clkDev)clkDev->release();
 +    if(pwrapMap)pwrapMap->release();if(pwrapDev)pwrapDev->release();
 +    if(gpioMap)gpioMap->release();if(gpioDev)gpioDev->release();
++    if(i2c2Map)i2c2Map->release();if(i2c2Dev)i2c2Dev->release();
      if(mapping)mapping->release();if(device)device->release();if(lock)IOLockFree(lock);
      IOService::free();
  }
@@ -4556,12 +4871,83 @@ index 961841b..3ef0f86 100644
 +    }
 +    source->setTimeoutMS(nextMs);
 +}
++void IOHIDEventService::mt6580EmitKey(uint16_t page, uint16_t usage, bool down, const char *name)
++{
++    ++a1260_key_events;
++    kprintf("A1260 KEY: %s (page=0x%x usage=0x%x) %s\n",name,(unsigned)page,(unsigned)usage,down?"DOWN":"UP");
++    if(!opened || !queue->sane())return;
++    IOS6LabKeyboardPacket kp;
++    if(ios6lab_make_key_packet(page,usage,down,mach_absolute_time(),&kp))
++        queue->enqueue(&kp,sizeof(kp));
++}
++void IOHIDEventService::mt6580PollExtenders(void)
++{
++    /* Native A1260 remote key map from mt6580-wt6580-we-n.dts */
++    static const struct { uint16_t page; uint16_t usage; const char *name; } aw9523Map[16] = {
++        { 0x0007U, 0x004fU, "RIGHT"    }, /* 0: KEY_RIGHT */
++        { 0x0007U, 0x003bU, "F2"       }, /* 1: KEY_F2 */
++        { 0x0007U, 0x0052U, "UP"       }, /* 2: KEY_UP */
++        { 0x0007U, 0x0028U, "ENTER"    }, /* 3: KEY_ENTER */
++        { 0x0007U, 0x003aU, "F1"       }, /* 4: KEY_F1 */
++        { 0x0007U, 0x0050U, "LEFT"     }, /* 5: KEY_LEFT */
++        { 0x0007U, 0x0051U, "DOWN"     }, /* 6: KEY_DOWN */
++        { 0x0007U, 0x0029U, "BACK"     }, /* 7: KEY_BACK -> Escape */
++        { 0x0007U, 0x0065U, "MENU"     }, /* 8: KEY_MENU -> Application */
++        { 0x0007U, 0x003eU, "F5"       }, /* 9: KEY_F5 */
++        { 0x0007U, 0x003dU, "F4"       }, /* 10: KEY_F4 */
++        { 0x0007U, 0x003cU, "F3"       }, /* 11: KEY_F3 */
++        { 0x000cU, 0x00e9U, "VOL_UP"   }, /* 12: KEY_VOLUMEUP -> iOS Volume+ */
++        { 0x000cU, 0x00eaU, "VOL_DOWN" }, /* 13: KEY_VOLUMEDOWN -> iOS Volume- */
++        { 0x000cU, 0x0040U, "HOME"     }, /* 14: KEY_HOME -> iOS Home Button */
++        { 0x0007U, 0x003fU, "F6"       }, /* 15: KEY_F6 */
++    };
++    if(aw9523Ready){
++        uint8_t p0=0,p1=0;
++        if(mt6580I2cReadBus(registers,0x5b,0x00,&p0,1) && mt6580I2cReadBus(registers,0x5b,0x01,&p1,1)){
++            uint16_t cur=(uint16_t)p0|((uint16_t)p1<<8);
++            uint16_t diff=cur^aw9523Prev;
++            if(diff){
++                aw9523Prev=cur;
++                for(unsigned i=0;i<16U;++i){
++                    if(diff&(1U<<i))
++                        mt6580EmitKey(aw9523Map[i].page,aw9523Map[i].usage,(cur&(1U<<i))!=0,aw9523Map[i].name);
++                }
++            }
++        }
++    }
++    if(aw9106Ready && i2c2Regs){
++        /* Apply pending RGB LED command if any */
++        uint32_t ledReq=a1260_led_pending;
++        if(ledReq&0x80000000U){
++            a1260_led_pending=0;
++            uint8_t r=(uint8_t)((ledReq>>16)&0xffU);
++            uint8_t g=(uint8_t)((ledReq>>8)&0xffU);
++            uint8_t b=(uint8_t)(ledReq&0xffU);
++            mt6580I2cWriteReg(i2c2Regs,0x5b,0x20,r);
++            mt6580I2cWriteReg(i2c2Regs,0x5b,0x21,g);
++            mt6580I2cWriteReg(i2c2Regs,0x5b,0x22,b);
++        }
++        uint8_t p0=0,p1=0;
++        if(mt6580I2cReadBus(i2c2Regs,0x5b,0x00,&p0,1) && mt6580I2cReadBus(i2c2Regs,0x5b,0x01,&p1,1)){
++            /* Matches gpio-aw9106.c: bits 0..3 from bank 1 (reg 0x01), bits 4..5 from bank 0 (reg 0x00) */
++            uint8_t cur=(uint8_t)(((p0&0x03U)<<4)|(p1&0x0fU));
++            uint8_t diff=(uint8_t)((cur^aw9106Prev)&0x18U); /* GPIO3=F8, GPIO4=F7 */
++            if(diff){
++                aw9106Prev=cur;
++                if(diff&0x08U)
++                    mt6580EmitKey(0x0007U,0x0041U,(cur&0x08U)!=0,"F8");
++                if(diff&0x10U)
++                    mt6580EmitKey(0x0007U,0x0040U,(cur&0x10U)!=0,"F7");
++            }
++        }
++    }
++}
 +void IOHIDEventService::pollMt6580(void)
 +{
 +    IOLockLock(lock);
 +    if(mt6580HwState==0){
-+        /* Enable CLK_MT6580_TOP_I2C1 (bit 4 clear-to-enable at 0x10000024). */
-+        clkRegs[0x24/4]&=~(1U<<4);
++        /* Enable CLK_MT6580_TOP_I2C1 (bit 4) and CLK_MT6580_TOP_I2C2 (bit 16) at 0x10000024. */
++        clkRegs[0x24/4]&=~((1U<<4)|(1U<<16));
 +        __sync_synchronize();
 +        /* Enable MT6350 VGP1 2.8V (0x0530 selector=5, 0x050a bit 15). */
 +        uint16_t con0=0,con1=0;
@@ -4575,9 +4961,7 @@ index 961841b..3ef0f86 100644
 +                con0=(uint16_t)(con0|0x8000U);
 +                mt6580PwrapWrite(0x050a,con0);
 +            }
-+            /* Enable MT6350 PMIC single-key Power long-press (~8s) hardware reset
-+             * (TOP_RST_MISC 0x011a: RG_PWRKEY_RST_EN=bit6, RG_HOMEKEY_RST_EN=0,
-+             * RG_PWRKEY_RST_TD=00), matching mt6580-wt6580-we-n.dts. */
++            /* Enable MT6350 PMIC single-key Power long-press (~8s) hardware reset */
 +            uint16_t rstMisc=0;
 +            if(mt6580PwrapRead(0x011a,&rstMisc)){
 +                uint16_t newRst=(uint16_t)((rstMisc&~0x0360U)|0x0040U);
@@ -4586,31 +4970,89 @@ index 961841b..3ef0f86 100644
 +                    (unsigned)rstMisc,(unsigned)newRst);
 +            }
 +        }
++        /* I2C1 (GPIO 59/62) + I2C2 (GPIO 60/63) pinmux */
 +        mt6580GpioSetMode(59,1);
 +        mt6580GpioSetMode(62,1);
-+        mt6580GpioSetMode(2,0);
-+        mt6580GpioSetDir(2,true);
-+        mt6580GpioSetOut(2,false);
-+        kprintf("IOS7LAB FT6336U power/reset-low: pwrap=%u con0=0x%04x con1=0x%04x\n",
++        mt6580GpioSetMode(60,1);
++        mt6580GpioSetMode(63,1);
++        /* Assert resets: FT6336U (GPIO2 low), AW9523 (GPIO72 low), AW9106 (GPIO73 low) */
++        mt6580GpioSetMode(2,0);  mt6580GpioSetDir(2,true);  mt6580GpioSetOut(2,false);
++        mt6580GpioSetMode(72,0); mt6580GpioSetDir(72,true); mt6580GpioSetOut(72,false);
++        mt6580GpioSetMode(73,0); mt6580GpioSetDir(73,true); mt6580GpioSetOut(73,false);
++        kprintf("IOS7LAB FT6336U+Extenders power/reset-low: pwrap=%u con0=0x%04x con1=0x%04x\n",
 +            (unsigned)pwOk,(unsigned)con0,(unsigned)con1);
 +        mt6580HwState=1;
 +        IOLockUnlock(lock);
 +        return;
 +    }
 +    if(mt6580HwState==1){
++        /* Release resets: FT6336U (GPIO2), AW9523 (GPIO72), AW9106 (GPIO73) */
 +        mt6580GpioSetOut(2,true);
++        mt6580GpioSetOut(72,true);
++        mt6580GpioSetOut(73,true);
 +        mt6580HwState=2;
 +        IOLockUnlock(lock);
 +        return;
 +    }
 +    if(mt6580HwState==2){
 +        mt6580I2cReset();
++        if(i2c2Regs)mt6580I2cResetBus(i2c2Regs);
 +        uint8_t chipId=0,vendorId=0;
 +        bool idOk=mt6580I2cReadRegs(0x38,0xa3,&chipId,1);
 +        bool venOk=mt6580I2cReadRegs(0x38,0xa8,&vendorId,1);
 +        a1260_touch_chip=((unsigned)idOk<<16)|((unsigned)chipId<<8)|(unsigned)vendorId;
 +        kprintf("IOS7LAB FT6336U probe: idOk=%u chip=0x%02x venOk=%u ven=0x%02x\n",
 +            (unsigned)idOk,(unsigned)chipId,(unsigned)venOk,(unsigned)vendorId);
++
++        /* Probe & configure AW9523 (I2C1 @ 0x5b): 16 remote keys */
++        uint8_t awId=0;
++        if(mt6580I2cReadBus(registers,0x5b,0x10,&awId,1) && awId==0x23U){
++            mt6580I2cWriteReg(registers,0x5b,0x12,0xffU); /* P0 GPIO mode */
++            mt6580I2cWriteReg(registers,0x5b,0x13,0xffU); /* P1 GPIO mode */
++            mt6580I2cWriteReg(registers,0x5b,0x04,0xffU); /* P0 input */
++            mt6580I2cWriteReg(registers,0x5b,0x05,0xffU); /* P1 input */
++            mt6580I2cWriteReg(registers,0x5b,0x06,0xffU); /* P0 IRQ mask */
++            mt6580I2cWriteReg(registers,0x5b,0x07,0xffU); /* P1 IRQ mask */
++            uint8_t p0=0,p1=0;
++            mt6580I2cReadBus(registers,0x5b,0x00,&p0,1);
++            mt6580I2cReadBus(registers,0x5b,0x01,&p1,1);
++            aw9523Prev=(uint16_t)p0|((uint16_t)p1<<8);
++            aw9523Ready=true;
++            a1260_aw9523_id=awId;
++            kprintf("A1260 AW9523 (I2C1 0x5b) online: id=0x%02x init_state=0x%04x (16 keys)\n",
++                (unsigned)awId,(unsigned)aw9523Prev);
++        }else{
++            kprintf("A1260 AW9523 (I2C1 0x5b) probe failed (id=0x%02x)\n",(unsigned)awId);
++        }
++
++        /* Probe & configure AW9106 (I2C2 @ 0x5b): 2 remote keys (GPIO3/4) + RGB LED (ch0/1/2) */
++        uint8_t auxId=0;
++        if(i2c2Regs && mt6580I2cReadBus(i2c2Regs,0x5b,0x10,&auxId,1) && auxId==0x23U){
++            mt6580I2cWriteReg(i2c2Regs,0x5b,0x06,0x03U); /* mask bank0 IRQ */
++            mt6580I2cWriteReg(i2c2Regs,0x5b,0x07,0x0fU); /* mask bank1 IRQ */
++            mt6580I2cWriteReg(i2c2Regs,0x5b,0x04,0x03U); /* bank0 (GPIO4..5) input */
++            mt6580I2cWriteReg(i2c2Regs,0x5b,0x05,0x08U); /* bank1 bit3 (GPIO3) input */
++            mt6580I2cWriteReg(i2c2Regs,0x5b,0x12,0x03U); /* bank0 GPIO mode */
++            mt6580I2cWriteReg(i2c2Regs,0x5b,0x13,0x08U); /* bank1: bit3 GPIO, bits0..2 LED mode! */
++            mt6580I2cWriteReg(i2c2Regs,0x5b,0x11,0x03U); /* GCC=3 (full LED current range) */
++            mt6580I2cWriteReg(i2c2Regs,0x5b,0x14,0x00U); /* direct dimming (no pattern) */
++            /* Soft green boot indicator on RGB LED (ch0=R, ch1=G, ch2=B) */
++            mt6580I2cWriteReg(i2c2Regs,0x5b,0x20,0x00U);
++            mt6580I2cWriteReg(i2c2Regs,0x5b,0x21,0x18U);
++            mt6580I2cWriteReg(i2c2Regs,0x5b,0x22,0x00U);
++            uint8_t p0=0,p1=0;
++            mt6580I2cReadBus(i2c2Regs,0x5b,0x00,&p0,1);
++            mt6580I2cReadBus(i2c2Regs,0x5b,0x01,&p1,1);
++            aw9106Prev=(uint8_t)(((p0&0x03U)<<4)|(p1&0x0fU));
++            aw9106Ready=true;
++            a1260_aw9106_id=auxId;
++            kprintf("A1260 AW9106 (I2C2 0x5b) online: id=0x%02x init_state=0x%02x (F7/F8 + RGB LED)\n",
++                (unsigned)auxId,(unsigned)aw9106Prev);
++        }else{
++            kprintf("A1260 AW9106 (I2C2 0x5b) probe failed (i2c2=%p id=0x%02x)\n",
++                (void *)(uintptr_t)i2c2Regs,(unsigned)auxId);
++        }
++
 +        mt6580HwState=3;
 +        IOLockUnlock(lock);
 +        return;
@@ -4626,28 +5068,21 @@ index 961841b..3ef0f86 100644
 +        if(!queue->sane() || !queue->enqueue(&pendingPacket6,sizeof(pendingPacket6))){IOLockUnlock(lock);return;}
 +        previousDown=(pendingPacket6.finger.options&0x20000)!=0;lastPacket6=pendingPacket6;lastValid=true;pending=false;
 +    }
-+    /* Poll MT6350_CHRSTATUS (0x0142) bit 1 (0=PWRKEY pressed) every ~32ms:
-+     * - Short press (<5s): emit iOS Home/Menu button (Consumer 0x0c / 0x40),
-+     *   which wakes a sleeping Lock Screen and returns to Home from any app.
-+     * - Long hold (>=5s): trigger clean warm reboot back to Android (ramoops intact). */
-+    static unsigned pwrDiv=0, pwrHeld=0, pwrKeyLogs=0;
++    /* Poll PMIC Power key + AW9523 (16 keys) + AW9106 (2 keys + RGB LED) every ~32ms */
++    static unsigned pwrDiv=0, pwrHeld=0;
 +    static bool pwrPrev=false;
 +    if(++pwrDiv>=2U){
 +        pwrDiv=0;
++        mt6580PollExtenders();
 +        uint16_t chrst=0xffffU;
 +        if(mt6580PwrapRead(0x0142,&chrst)){
 +            bool pressed=!(chrst&0x0002U);
 +            if(pressed!=pwrPrev){
 +                pwrPrev=pressed;
-+                if(opened){
-+                    IOS6LabKeyboardPacket kp;
-+                    if(ios6lab_make_key_packet(0x000cU,0x0040U,pressed,mach_absolute_time(),&kp) &&
-+                       queue->sane()){
-+                        queue->enqueue(&kp,sizeof(kp));
-+                        if(pwrKeyLogs++<16)
-+                            kprintf("A1260 PWRKEY -> Home %s\n",pressed?"DOWN":"UP");
-+                    }
-+                }
++                /* Short-press Power -> iOS Power/Lock button (Consumer 0x0c / 0x30);
++                 * AW9523 key-14 is now the dedicated physical Home button (0x0c / 0x40)! */
++                mt6580EmitKey(0x000cU,aw9523Ready?0x0030U:0x0040U,pressed,
++                              aw9523Ready?"POWER":"POWER->HOME");
 +            }
 +            if(pressed){
 +                if(++pwrHeld>=150U){
@@ -4705,7 +5140,7 @@ index 961841b..3ef0f86 100644
      IOLockLock(lock);
      if(ios7lab_ps2_poll_tick(&pollState))
          IOLog("IOS7LAB PS2 AUX_POLL timeout; no further commands, retain framing\n");
-@@ -263,14 +594,18 @@ IOReturn IOHIDEventService::method(uint32_t selector,IOExternalMethodArguments *
+@@ -263,14 +789,18 @@ IOReturn IOHIDEventService::method(uint32_t selector,IOExternalMethodArguments *
      if((selector==0 || selector==1) && args->scalarInputCount==1 && args->scalarInput &&
         !args->structureInputSize && !args->scalarOutputCount && !args->structureOutputSize){
          if(args->scalarInput[0])return kIOReturnUnsupported;
@@ -4728,7 +5163,7 @@ index 961841b..3ef0f86 100644
          IOLockUnlock(lock);return available?kIOReturnSuccess:kIOReturnNotFound;
      }
      return kIOReturnUnsupported;
-@@ -318,7 +653,7 @@ IOReturn IOS7LabHIDTouchClient::externalMethod(uint32_t selector,IOExternalMetho
+@@ -318,7 +848,7 @@ IOReturn IOS7LabHIDTouchClient::externalMethod(uint32_t selector,IOExternalMetho
  IOReturn IOHIDEventService::newUserClient(task_t task,void *security,UInt32 type,
      OSDictionary *properties,IOUserClient **handler)
  {
@@ -4737,7 +5172,7 @@ index 961841b..3ef0f86 100644
      if(type || !handler)return kIOReturnBadArgument;
      *handler=0;
      IOS7LabHIDTouchClient *client=new IOS7LabHIDTouchClient;
-@@ -331,7 +666,8 @@ IOReturn IOHIDEventService::newUserClient(task_t task,void *security,UInt32 type
+@@ -331,7 +861,8 @@ IOReturn IOHIDEventService::newUserClient(task_t task,void *security,UInt32 type
  void ios7lab_register_hid_touch(IOService *platform)
  {
      int enabled=0;
@@ -12031,10 +12466,10 @@ index 0000000..0238018
 +}
 diff --git a/xnu/pexpert/arm/pe_mt6580_usb.c b/xnu/pexpert/arm/pe_mt6580_usb.c
 new file mode 100644
-index 0000000..4bc597f
+index 0000000..ee6bfc4
 --- /dev/null
 +++ b/xnu/pexpert/arm/pe_mt6580_usb.c
-@@ -0,0 +1,1182 @@
+@@ -0,0 +1,1223 @@
 +/*
 + * MT6580 MUSB Peripheral + USB 2.0 CDC-ACM Live Debug Serial Console for A1260.
 + *
@@ -12724,7 +13159,9 @@ index 0000000..4bc597f
 +                      "  put <p> <n> [m] - upload raw binary file (<n> bytes, octal mode [m], default 755)\n"
 +                      "  stat <path>     - check file existence, mode, owner & size\n"
 +                      "  sync            - flush root HFS+ filesystem to eMMC\n"
-+                      "  status          - system, display, touch, eMMC, USB & watchdog stats\n"
++                      "  bl <0..255>     - set physical LCD backlight PWM brightness (0=off)\n"
++                      "  led <r> <g> <b> - set AW9106 RGB status LED (0..255 each)\n"
++                      "  status          - system, display, touch, keys, BL, eMMC, USB stats\n"
 +                      "  ps              - list all running processes\n"
 +                      "  thr <name|pid>  - dump threads & backtraces for matching process\n"
 +                      "  dmesg [filter]  - replay last 4 KiB of kernel log (or grep 64 KiB log)\n"
@@ -12783,16 +13220,55 @@ index 0000000..4bc597f
 +        usb_reply_u32(g_put_want);
 +        usb_reply_str("\n");
 +        return;
++    } else if (!strncmp(line, "bl ", 3)) {
++        extern void a1260_mt6580_set_backlight(unsigned level);
++        int lv = 0;
++        if (parse_int(line + 3, &lv) && lv >= 0 && lv <= 255) {
++            a1260_mt6580_set_backlight((unsigned)lv);
++            usb_reply_str("backlight="); usb_reply_u32((uint32_t)lv); usb_reply_str("\n");
++        } else {
++            usb_reply_str("usage: bl <0..255>\n");
++        }
++    } else if (!strncmp(line, "led ", 4)) {
++        extern void a1260_mt6580_set_led(uint8_t r, uint8_t g, uint8_t b);
++        int r = 0, g = 0, b = 0;
++        const char *p = line + 4;
++        if (parse_int(p, &r)) {
++            while (*p == ' ') ++p;
++            while (*p >= '0' && *p <= '9') ++p;
++            if (parse_int(p, &g)) {
++                while (*p == ' ') ++p;
++                while (*p >= '0' && *p <= '9') ++p;
++                if (parse_int(p, &b)) {
++                    a1260_mt6580_set_led((uint8_t)r, (uint8_t)g, (uint8_t)b);
++                    usb_reply_str("led="); usb_reply_u32((uint32_t)r);
++                    usb_reply_str(","); usb_reply_u32((uint32_t)g);
++                    usb_reply_str(","); usb_reply_u32((uint32_t)b);
++                    usb_reply_str("\n");
++                } else {
++                    usb_reply_str("usage: led <r> <g> <b>\n");
++                }
++            } else {
++                usb_reply_str("usage: led <r> <g> <b>\n");
++            }
++        } else {
++            usb_reply_str("usage: led <r> <g> <b>\n");
++        }
 +    } else if (!strcmp(line, "status")) {
 +        extern unsigned int vm_page_free_count;
 +        extern volatile unsigned int a1260_fb_presented_frames;
 +        extern volatile unsigned int a1260_emmc_wr_sectors, a1260_touch_seq, a1260_touch_err;
++        extern volatile unsigned int a1260_aw9523_id, a1260_aw9106_id, a1260_key_events, a1260_bl_level;
 +        usb_reply_str("free_pages="); usb_reply_u32(vm_page_free_count);
 +        usb_reply_str(" fb_frames="); usb_reply_u32(a1260_fb_presented_frames);
 +        usb_reply_str(" emmc_wr="); usb_reply_u32(a1260_emmc_wr_sectors);
 +        usb_reply_str(" touch="); usb_reply_u32(a1260_touch_seq);
 +        usb_reply_str(" (err="); usb_reply_u32(a1260_touch_err);
-+        usb_reply_str(")\nusb: speed="); usb_reply_str(g_hs ? "HS(512)" : "FS(64)");
++        usb_reply_str(")\nhw: aw9523="); usb_reply_u32(a1260_aw9523_id);
++        usb_reply_str(" aw9106="); usb_reply_u32(a1260_aw9106_id);
++        usb_reply_str(" keys="); usb_reply_u32(a1260_key_events);
++        usb_reply_str(" bl="); usb_reply_u32(a1260_bl_level);
++        usb_reply_str("\nusb: speed="); usb_reply_str(g_hs ? "HS(512)" : "FS(64)");
 +        usb_reply_str(" resets="); usb_reply_u32(a1260_usb_resets);
 +        usb_reply_str(" setups="); usb_reply_u32(a1260_usb_setups);
 +        usb_reply_str(" tx="); usb_reply_u32(a1260_usb_tx);
