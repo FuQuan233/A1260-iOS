@@ -19,11 +19,14 @@ OUT_DIR="$REPO_ROOT/work/a1260-linux-A12601A183202213"
 KERNEL="$REPO_ROOT/work/a1260-xnu/build-a1260-pid1/obj/DEVELOPMENT_ARM_ARMPBA8/mach_kernel"
 DO_PACK=1
 WAIT_SEC=720
+WAIT_MODE="adb"
 ADB_PORT="${A1260_LINUX_ADB_PORT:-5038}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --no-pack) DO_PACK=0; shift ;;
+    --no-wait) WAIT_MODE="none"; shift ;;
+    --wait-usb) WAIT_MODE="usb"; shift ;;
     --serial) SERIAL="$2"; shift 2 ;;
     --base) BASE_IMG="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
@@ -79,6 +82,22 @@ fi
 
 timeout 120 "$FASTBOOT" -s "$SERIAL" boot "$IMG"
 echo "FASTBOOT_BOOT_SENT serial=$SERIAL tag=$TAG time=$(date +%T)"
+
+if [[ "$WAIT_MODE" == "none" ]]; then
+  exit 0
+fi
+
+if [[ "$WAIT_MODE" == "usb" ]]; then
+  for _ in $(seq 1 90); do
+    if [[ -e /dev/ttyACM0 ]]; then
+      echo "USB_CONSOLE_READY dev=/dev/ttyACM0 time=$(date +%T)"
+      exit 0
+    fi
+    sleep 1
+  done
+  echo "ERROR: /dev/ttyACM0 did not appear within 90s" >&2
+  exit 1
+fi
 
 BACK=0
 LOOPS=$(( WAIT_SEC / 2 ))

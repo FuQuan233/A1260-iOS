@@ -631,7 +631,7 @@ index 72d840a..97ae79d 100644
          if(error) {
              state->r[0] = error;
 diff --git a/xnu/bsd/kern/bsd_init.c b/xnu/bsd/kern/bsd_init.c
-index 64ccc6b..67341b8 100644
+index 64ccc6b..9d411c0 100644
 --- a/xnu/bsd/kern/bsd_init.c
 +++ b/xnu/bsd/kern/bsd_init.c
 @@ -88,6 +88,9 @@
@@ -644,7 +644,19 @@ index 64ccc6b..67341b8 100644
  #include <sys/conf.h>
  #include <sys/buf_internal.h>
  #include <sys/clist.h>
-@@ -389,6 +392,105 @@ extern void run_bringup_tests(void);
+@@ -147,6 +150,11 @@
+ #include <net/if_ether.h>		/* for ether_family_init() */
+ #include <vm/vm_protos.h>		/* for vnode_pager_bootstrap() */
+ #include <miscfs/devfs/devfsdefs.h>	/* for devfs_kernel_mount() */
++#include <miscfs/devfs/devfs.h>		/* for devfs_make_node() */
++#include <sys/fcntl.h>
++#include <sys/ioctl.h>
++#include <sys/termios.h>
++#include <sys/select.h>
+ #include <mach/host_priv.h>		/* for host_set_exception_ports() */
+ #include <kern/host.h>			/* for host_priv_self() */
+ #include <vm/vm_kern.h>			/* for kmem_suballoc() */
+@@ -389,6 +397,399 @@ extern void run_bringup_tests(void);
  
  extern void IOServicePublishResource(const char *, boolean_t);
  
@@ -745,12 +757,306 @@ index 64ccc6b..67341b8 100644
 +		}
 +	}
 +}
++
++void
++a1260_usb_bsd_ps(void (*emit)(const char *))
++{
++	if (!emit)
++		return;
++	char buf[96];
++	proc_t p;
++	unsigned int total = 0;
++	for (p = allproc.lh_first; p != NULL && total < 128; p = p->p_list.le_next, ++total) {
++		snprintf(buf, sizeof(buf), "%4d  %s\n", p->p_pid, p->p_comm);
++		emit(buf);
++	}
++	snprintf(buf, sizeof(buf), "Total: %u procs\n", total);
++	emit(buf);
++}
++
++void
++a1260_usb_bsd_thr(const char *match, void (*emit)(const char *))
++{
++	if (!match || !emit)
++		return;
++	extern void a1260_dump_task_threads_cb(void *, const char *, void (*)(const char *));
++	int want_pid = -1;
++	if (match[0] >= '0' && match[0] <= '9') {
++		want_pid = 0;
++		for (const char *s = match; *s >= '0' && *s <= '9'; ++s)
++			want_pid = want_pid * 10 + (*s - '0');
++	}
++	proc_t p;
++	unsigned int found = 0;
++	char hdr[96];
++	for (p = allproc.lh_first; p != NULL; p = p->p_list.le_next) {
++		int hit = (want_pid >= 0) ? (p->p_pid == want_pid)
++		                          : (strncmp(p->p_comm, match, strlen(match)) == 0);
++		if (hit) {
++			snprintf(hdr, sizeof(hdr), "PID %d (%s):\n", p->p_pid, p->p_comm);
++			emit(hdr);
++			a1260_dump_task_threads_cb(p->task, p->p_comm, emit);
++			++found;
++		}
++	}
++	if (!found)
++		emit("no matching process\n");
++}
++
++int
++a1260_usb_bsd_kill(int pid, int sig)
++{
++	if (pid <= 1 || sig <= 0 || sig >= NSIG)
++		return EINVAL;
++	proc_t target = proc_find(pid);
++	if (!target)
++		return ESRCH;
++	psignal(target, sig);
++	proc_rele(target);
++	return 0;
++}
++
++void
++a1260_usb_bsd_sync(void)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	mount_t mp = mountlist.tqh_first;
++	if (mp != NULL && !(mp->mnt_flag & MNT_RDONLY)) {
++		(void)VFS_SYNC(mp, MNT_WAIT, ctx);
++	}
++}
++
++int
++a1260_usb_bsd_stat(const char *path, void (*emit)(const char *))
++{
++	if (!path || !emit)
++		return EINVAL;
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int err = vnode_open(path, O_RDONLY, 0, 0, &vp, ctx);
++	char buf[160];
++	if (err) {
++		snprintf(buf, sizeof(buf), "stat(%s): errno=%d\n", path, err);
++		emit(buf);
++		return err;
++	}
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	VATTR_WANTED(&va, va_mode);
++	VATTR_WANTED(&va, va_uid);
++	VATTR_WANTED(&va, va_gid);
++	err = vnode_getattr(vp, &va, ctx);
++	(void)vnode_close(vp, FREAD, ctx);
++	if (err) {
++		snprintf(buf, sizeof(buf), "getattr(%s): errno=%d\n", path, err);
++	} else {
++		snprintf(buf, sizeof(buf), "%s: mode=0%o uid=%u gid=%u size=%llu\n",
++			path, (unsigned)va.va_mode, (unsigned)va.va_uid, (unsigned)va.va_gid,
++			(unsigned long long)va.va_data_size);
++	}
++	emit(buf);
++	return err;
++}
++
++int
++a1260_usb_bsd_write_file(const char *path, const void *data, uint32_t len, uint32_t mode)
++{
++	if (!path || !data)
++		return EINVAL;
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int err = vnode_open(path, (O_CREAT | FWRITE), (int)(mode & 0777u), 0, &vp, ctx);
++	if (err)
++		return err;
++	(void)vnode_setsize(vp, (off_t)0, 0, ctx);
++	int resid = 0;
++	if (len > 0) {
++		err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)len, (off_t)0,
++			UIO_SYSSPACE, IO_UNIT | IO_NOAUTH, vfs_context_ucred(ctx), &resid,
++			vfs_context_proc(ctx));
++	}
++	if (err == 0) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_mode, (mode_t)(mode & 07777u));
++		(void)vnode_setattr(vp, &va, ctx);
++		(void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	}
++	mount_t mp = vnode_mount(vp);
++	(void)vnode_close(vp, FWRITE, ctx);
++	if (err == 0 && mp != NULL)
++		(void)VFS_SYNC(mp, MNT_WAIT, ctx);
++	return err;
++}
++
++/* /dev/ttyUSB0 character device bridged to MT6580 MUSB CDC-ACM */
++extern uint32_t a1260_usb_tty_rx_avail(void);
++extern uint32_t a1260_usb_tty_rx_read(uint8_t *dst, uint32_t max_len);
++extern uint32_t a1260_usb_tty_tx_space(void);
++extern uint32_t a1260_usb_tty_tx_write(const uint8_t *src, uint32_t len);
++extern int a1260_usb_tty_attached(void);
++
++volatile unsigned int a1260_usb_tty_opens = 0;
++static int a1260_usb_tty_rx_chan = 0;
++static int a1260_usb_tty_tx_chan = 0;
++static struct selinfo a1260_usb_tty_sel;
++static struct termios a1260_usb_tty_termios;
++static struct winsize a1260_usb_tty_winsz = { 24, 80, 0, 0 };
++
++void
++a1260_usb_tty_wakeup(void)
++{
++	wakeup(&a1260_usb_tty_rx_chan);
++	selwakeup(&a1260_usb_tty_sel);
++}
++
++static int
++a1260_usb_tty_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	++a1260_usb_tty_opens;
++	return 0;
++}
++
++static int
++a1260_usb_tty_close(__unused dev_t dev, __unused int flags, __unused int mode, __unused struct proc *p)
++{
++	if (a1260_usb_tty_opens > 0)
++		--a1260_usb_tty_opens;
++	return 0;
++}
++
++static int
++a1260_usb_tty_read(__unused dev_t dev, struct uio *uio, int ioflag)
++{
++	uint8_t buf[256];
++	while (a1260_usb_tty_rx_avail() == 0) {
++		if (ioflag & IO_NDELAY)
++			return EWOULDBLOCK;
++		int err = tsleep(&a1260_usb_tty_rx_chan, PZERO | PCATCH, "usbtty", 0);
++		if (err)
++			return err;
++	}
++	user_ssize_t resid = uio_resid(uio);
++	uint32_t want = resid > (user_ssize_t)sizeof(buf) ? (uint32_t)sizeof(buf) : (uint32_t)resid;
++	if (want == 0)
++		return 0;
++	uint32_t got = a1260_usb_tty_rx_read(buf, want);
++	if (got == 0)
++		return 0;
++	return uiomove((caddr_t)buf, (int)got, uio);
++}
++
++static int
++a1260_usb_tty_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	uint8_t buf[256];
++	while (uio_resid(uio) > 0) {
++		user_ssize_t resid = uio_resid(uio);
++		int chunk = resid > (user_ssize_t)sizeof(buf) ? (int)sizeof(buf) : (int)resid;
++		int err = uiomove((caddr_t)buf, chunk, uio);
++		if (err)
++			return err;
++		uint32_t off = 0;
++		int spins = 0;
++		while (off < (uint32_t)chunk) {
++			uint32_t n = a1260_usb_tty_tx_write(buf + off, (uint32_t)chunk - off);
++			off += n;
++			if (off < (uint32_t)chunk) {
++				if (!a1260_usb_tty_attached() || ++spins > 50)
++					break;
++				(void)tsleep(&a1260_usb_tty_tx_chan, PZERO | PCATCH, "usbtx", hz / 50 + 1);
++			}
++		}
++	}
++	return 0;
++}
++
++static int
++a1260_usb_tty_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
++{
++	switch (cmd) {
++	case TIOCGETA:
++		*(struct termios *)data = a1260_usb_tty_termios;
++		return 0;
++	case TIOCSETA:
++	case TIOCSETAW:
++	case TIOCSETAF:
++		a1260_usb_tty_termios = *(struct termios *)data;
++		return 0;
++	case TIOCGWINSZ:
++		*(struct winsize *)data = a1260_usb_tty_winsz;
++		return 0;
++	case TIOCSWINSZ:
++		a1260_usb_tty_winsz = *(struct winsize *)data;
++		return 0;
++	case FIONREAD:
++		*(int *)data = (int)a1260_usb_tty_rx_avail();
++		return 0;
++	case FIONBIO:
++	case FIOASYNC:
++	case TIOCSCTTY:
++	case TIOCGPGRP:
++	case TIOCSPGRP:
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static int
++a1260_usb_tty_select(__unused dev_t dev, int which, void *wql, struct proc *p)
++{
++	if (which == FREAD) {
++		if (a1260_usb_tty_rx_avail() > 0)
++			return 1;
++		selrecord(p, &a1260_usb_tty_sel, wql);
++		return 0;
++	}
++	if (which == FWRITE)
++		return 1;
++	return 0;
++}
++
++static struct cdevsw a1260_usb_tty_cdevsw = {
++	a1260_usb_tty_open,
++	a1260_usb_tty_close,
++	a1260_usb_tty_read,
++	a1260_usb_tty_write,
++	a1260_usb_tty_ioctl,
++	(stop_fcn_t *)nulldev,
++	(reset_fcn_t *)nulldev,
++	NULL,
++	a1260_usb_tty_select,
++	eno_mmap,
++	eno_strat,
++	eno_getc,
++	eno_putc,
++	D_TTY
++};
++
++static void
++a1260_usb_tty_init(void)
++{
++	a1260_usb_tty_termios.c_iflag = ICRNL | IXON;
++	a1260_usb_tty_termios.c_oflag = OPOST | ONLCR;
++	a1260_usb_tty_termios.c_cflag = CS8 | CREAD | CLOCAL;
++	a1260_usb_tty_termios.c_lflag = 0;
++	a1260_usb_tty_termios.c_ispeed = B115200;
++	a1260_usb_tty_termios.c_ospeed = B115200;
++	int maj = cdevsw_add(-1, &a1260_usb_tty_cdevsw);
++	if (maj >= 0) {
++		devfs_make_node(makedev(maj, 0), DEVFS_CHAR,
++			UID_ROOT, GID_WHEEL, 0666, "ttyUSB0", 0);
++		kprintf("A1260 USB: registered /dev/ttyUSB0 (major=%d)\n", maj);
++	}
++}
 +#endif
 +
  void
  bsd_init(void)
  {
-@@ -402,7 +504,12 @@ bsd_init(void)
+@@ -402,7 +803,12 @@ bsd_init(void)
  	boolean_t       netboot = FALSE;
  #endif
  
@@ -764,7 +1070,7 @@ index 64ccc6b..67341b8 100644
  
  	throttle_init();
  
-@@ -685,6 +792,9 @@ bsd_init(void)
+@@ -685,6 +1091,9 @@ bsd_init(void)
  	/* Initialize the file systems. */
  	bsd_init_kprintf("calling vfsinit\n");
  	vfsinit();
@@ -774,7 +1080,7 @@ index 64ccc6b..67341b8 100644
  
  #if SOCKETS
  	/* Initialize per-CPU cache allocator */
-@@ -852,6 +962,9 @@ bsd_init(void)
+@@ -852,6 +1261,9 @@ bsd_init(void)
  	inittodr(0);
  
  	/* Mount the root file system. */
@@ -784,7 +1090,7 @@ index 64ccc6b..67341b8 100644
  	while( TRUE) {
  		int err;
  
-@@ -862,7 +975,15 @@ bsd_init(void)
+@@ -862,7 +1274,15 @@ bsd_init(void)
  #endif
  
  		bsd_init_kprintf("vfs_mountroot\n");
@@ -801,7 +1107,7 @@ index 64ccc6b..67341b8 100644
          printf("Leo boot: vfs_mountroot begin\n");
          err = vfs_mountroot();
          printf("Leo boot: vfs_mountroot returned errno=%d\n", err);
-@@ -918,6 +1039,9 @@ bsd_init(void)
+@@ -918,6 +1338,9 @@ bsd_init(void)
  	(void)vnode_ref(rootvnode);
  	(void)vnode_put(rootvnode);
  	filedesc0.fd_cdir = rootvnode;
@@ -811,7 +1117,17 @@ index 64ccc6b..67341b8 100644
  
  #if NFSCLIENT
  	if (netboot) {
-@@ -1008,6 +1132,9 @@ bsdinit_task(void)
+@@ -964,6 +1387,9 @@ bsd_init(void)
+ 
+ 	    bsd_init_kprintf("calling devfs_kernel_mount\n");
+ 	    devfs_kernel_mount(mounthere);
++#if A1260_ENTRY_CHECK >= 13
++	    a1260_usb_tty_init();
++#endif
+ 	}
+ #endif /* DEVFS */
+ 	
+@@ -1008,6 +1434,9 @@ bsdinit_task(void)
  	struct uthread *ut;
  	thread_t thread;
  
@@ -821,6 +1137,19 @@ index 64ccc6b..67341b8 100644
  	process_name("init", p);
  
  	ux_handler_init();
+@@ -1027,6 +1456,12 @@ bsdinit_task(void)
+ #if CONFIG_MACF
+ 	mac_cred_label_associate_user(p->p_ucred);
+ 	mac_task_label_update_cred (p->p_ucred, (struct task *) p->task);
++#endif
++#if A1260_ENTRY_CHECK == 14
++	{
++		extern void a1260_mt6580_usb_start(void);
++		a1260_mt6580_usb_start();
++	}
+ #endif
+ 	load_init_program(p);
+ 	lock_trace = 1;
 diff --git a/xnu/bsd/kern/decmpfs.c b/xnu/bsd/kern/decmpfs.c
 index a2d649e..b06e1ba 100644
 --- a/xnu/bsd/kern/decmpfs.c
@@ -5395,10 +5724,10 @@ index 0000000..d8c07b6
 +	{0x00,0x76,0xdc,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
 +};
 diff --git a/xnu/osfmk/arm/arm_init.c b/xnu/osfmk/arm/arm_init.c
-index dba9c80..81b5955 100644
+index dba9c80..2dc37c5 100644
 --- a/xnu/osfmk/arm/arm_init.c
 +++ b/xnu/osfmk/arm/arm_init.c
-@@ -40,6 +40,739 @@
+@@ -40,6 +40,743 @@
  #include <kern/startup.h>
  #include "proc_reg.h"
  
@@ -5666,6 +5995,10 @@ index dba9c80..81b5955 100644
 +        a1260_vm_log->log_length = length + 1;
 +    }
 +#if A1260_ENTRY_CHECK == 14
++    {
++        extern void a1260_usb_putc(char c);
++        a1260_usb_putc(c);
++    }
 +    if (a1260_pstore)
 +        a1260_pstore_putc(a1260_pstore, c);
 +#endif
@@ -6138,7 +6471,7 @@ index dba9c80..81b5955 100644
  int debug_task;
  
  extern uint8_t *irqstack;
-@@ -72,12 +805,75 @@ extern unsigned int ios7leo_read_mvfr0(void);
+@@ -72,12 +809,75 @@ extern unsigned int ios7leo_read_mvfr0(void);
  #endif
  void arm_init(boot_args * args)
  {
@@ -6214,7 +6547,7 @@ index dba9c80..81b5955 100644
      /*
       * We are in. 
       */
-@@ -124,6 +920,9 @@ void arm_init(boot_args * args)
+@@ -124,6 +924,9 @@ void arm_init(boot_args * args)
      PE_early_puts("arm_init: calling thread_bootstrap\n");
      thread_bootstrap();
  
@@ -6224,7 +6557,7 @@ index dba9c80..81b5955 100644
      /*
       * CPU initialization. 
       */
-@@ -139,6 +938,9 @@ void arm_init(boot_args * args)
+@@ -139,6 +942,9 @@ void arm_init(boot_args * args)
      PE_early_puts("arm_init: calling processor_bootstrap\n");
      processor_bootstrap();
  
@@ -6234,7 +6567,7 @@ index dba9c80..81b5955 100644
      /*
       * Initialize the ARM platform expert. 
       */
-@@ -150,6 +952,9 @@ void arm_init(boot_args * args)
+@@ -150,6 +956,9 @@ void arm_init(boot_args * args)
       */
      PE_init_kprintf(FALSE);
  
@@ -6244,7 +6577,7 @@ index dba9c80..81b5955 100644
      /*
       * Set maximum memory size based on boot-args. 
       */
-@@ -167,6 +972,39 @@ void arm_init(boot_args * args)
+@@ -167,6 +976,39 @@ void arm_init(boot_args * args)
  #endif
      arm_vm_init(maxMem, args);
  
@@ -6284,7 +6617,7 @@ index dba9c80..81b5955 100644
      /*
       * Kernel early bootstrap. 
       */
-@@ -187,7 +1025,7 @@ void arm_init(boot_args * args)
+@@ -187,7 +1029,7 @@ void arm_init(boot_args * args)
       */
      char tempbuf[16];
  
@@ -6293,7 +6626,7 @@ index dba9c80..81b5955 100644
          kprintf("cache: No caching enabled (I+D).\n");
      } else {
          kprintf("cache: initializing i+dcache ... ");
-@@ -229,6 +1067,10 @@ void arm_init(boot_args * args)
+@@ -229,6 +1071,10 @@ void arm_init(boot_args * args)
       * VFP/float initialization. 
       */
      init_vfp();
@@ -9914,7 +10247,7 @@ index af8b48b..c8803f9 100644
  
  	continuation();
 diff --git a/xnu/osfmk/kern/startup.c b/xnu/osfmk/kern/startup.c
-index 6a6801e..15f3350 100644
+index 6a6801e..f8f8e72 100644
 --- a/xnu/osfmk/kern/startup.c
 +++ b/xnu/osfmk/kern/startup.c
 @@ -106,6 +106,24 @@
@@ -9987,7 +10320,7 @@ index 6a6801e..15f3350 100644
  	load_context(thread);
  	/*NOTREACHED*/
  }
-@@ -261,6 +294,216 @@ int kth_started = 0;
+@@ -261,6 +294,274 @@ int kth_started = 0;
  
  vm_offset_t vm_kernel_addrperm;
  
@@ -10029,6 +10362,13 @@ index 6a6801e..15f3350 100644
 +		extern void a1260_mt6580_wdt_ping(void);
 +		a1260_mt6580_wdt_ping();
 +	}
++	extern volatile int a1260_wd_disabled;
++	if (a1260_wd_disabled) {
++		++extensions;
++		timer_call_enter(&a1260_bsd_watchdog,
++		    mach_absolute_time() + A1260_BSD_CHECKPOINT_NS, TIMER_CALL_CRITICAL);
++		return;
++	}
 +	if (a1260_bsd_root->pid1_phase == 3 && extensions < max_ext &&
 +	    (returns != prior_returns || (repeats <= 1 && faults != prior_faults)) &&
 +	    (emmc_root || a1260_rootfs_watchdog_refresh())) {
@@ -10037,12 +10377,14 @@ index 6a6801e..15f3350 100644
 +		extern volatile unsigned int a1260_touch_chip, a1260_touch_opened, a1260_touch_seq, a1260_touch_err, a1260_touch_reader;
 +		extern volatile unsigned int a1260_emmc_wr_sectors, a1260_emmc_wr_st;
 +		extern volatile int a1260_emmc_wr_err;
++		extern volatile unsigned int a1260_usb_resets, a1260_usb_setups, a1260_usb_cfg, a1260_usb_dtr;
 +		prior_returns = returns;
 +		prior_faults = faults;
-+		kprintf("PID 1 watchdog: progress observed, extending checkpoint %u free_pages=%u fb_frames=%u wr=%u(%d/%x) touch=%x/%u/%u/%u/%u\n",
++		kprintf("PID 1 watchdog: progress observed, extending checkpoint %u free_pages=%u fb_frames=%u wr=%u(%d/%x) touch=%x/%u/%u/%u/%u usb=%u/%u/%u/%u\n",
 +		    ++extensions, vm_page_free_count, a1260_fb_presented_frames,
 +		    a1260_emmc_wr_sectors, a1260_emmc_wr_err, a1260_emmc_wr_st,
-+		    a1260_touch_chip, a1260_touch_opened, a1260_touch_seq, a1260_touch_err, a1260_touch_reader);
++		    a1260_touch_chip, a1260_touch_opened, a1260_touch_seq, a1260_touch_err, a1260_touch_reader,
++		    a1260_usb_resets, a1260_usb_setups, a1260_usb_cfg, a1260_usb_dtr);
 +		timer_call_enter(&a1260_bsd_watchdog,
 +		    mach_absolute_time() + A1260_BSD_CHECKPOINT_NS, TIMER_CALL_CRITICAL);
 +		return;
@@ -10054,6 +10396,55 @@ index 6a6801e..15f3350 100644
 +#endif
 +
 +#if A1260_ENTRY_CHECK == 14
++void
++a1260_dump_task_threads_cb(void *task_ptr, const char *name, void (*emit)(const char *))
++{
++	task_t task = (task_t)task_ptr;
++	if (!task || !emit)
++		return;
++	thread_t th;
++	unsigned int n = 0;
++	char line[256];
++	queue_iterate(&task->threads, th, thread_t, task_threads) {
++		if (n++ >= 16u)
++			break;
++		uint32_t pc = 0, lr = 0, sp = 0, fp = 0;
++		uint32_t bt[6] = {0, 0, 0, 0, 0, 0};
++		unsigned int bt_n = 0;
++		if (th->machine.uss) {
++			pc = th->machine.uss->pc;
++			lr = th->machine.uss->lr;
++			sp = th->machine.uss->sp;
++			fp = th->machine.uss->r[7];
++		}
++		if (task->map && task->map->pmap && fp) {
++			pmap_t pm = task->map->pmap;
++			uint32_t cur = fp;
++			for (unsigned int f = 0; f < 6u; ++f) {
++				if (cur < 0x1000u || cur >= 0x40000000u || (cur & 3u) || (cur & 0xfffu) > 0xff8u)
++					break;
++				ppnum_t pn = pmap_find_phys(pm, (addr64_t)cur);
++				if (!pn || !pmap_valid_page(pn))
++					break;
++				const uint32_t *kva = (const uint32_t *)phystokv(((uint32_t)pn << 12) | (cur & 0xfffu));
++				uint32_t next_fp = kva[0];
++				uint32_t ret_lr = kva[1];
++				if (!ret_lr)
++					break;
++				bt[bt_n++] = ret_lr;
++				if (next_fp <= cur)
++					break;
++				cur = next_fp;
++			}
++		}
++		snprintf(line, sizeof(line), "  %s#%u: st=%x wev=%x cont=%x pc=%x lr=%x sp=%x bt=%x,%x,%x,%x,%x,%x\n",
++		    name, n, (unsigned)th->state, (unsigned)(uintptr_t)th->wait_event,
++		    (unsigned)(uintptr_t)th->continuation, pc, lr, sp,
++		    bt[0], bt[1], bt[2], bt[3], bt[4], bt[5]);
++		emit(line);
++	}
++}
++
 +void
 +a1260_dump_task_threads(void *task_ptr, const char *name)
 +{
@@ -10204,7 +10595,7 @@ index 6a6801e..15f3350 100644
  /*
   * Now running in a thread.  Kick off other services,
   * invoke user bootstrap, enter pageout loop.
-@@ -270,12 +513,45 @@ kernel_bootstrap_thread(void)
+@@ -270,12 +571,45 @@ kernel_bootstrap_thread(void)
  {
  	processor_t		processor = current_processor();
  
@@ -10251,7 +10642,7 @@ index 6a6801e..15f3350 100644
  
  	/*
  	 * N.B. Do not stick anything else
-@@ -286,6 +562,24 @@ kernel_bootstrap_thread(void)
+@@ -286,6 +620,24 @@ kernel_bootstrap_thread(void)
  	kernel_bootstrap_thread_kprintf("calling sched_startup\n");
  	sched_startup();
  
@@ -10276,7 +10667,7 @@ index 6a6801e..15f3350 100644
  	/*
  	 * Thread lifecycle maintenance (teardown, stack allocation)
  	 */
-@@ -297,6 +591,9 @@ kernel_bootstrap_thread(void)
+@@ -297,6 +649,9 @@ kernel_bootstrap_thread(void)
  	 */
  	kernel_bootstrap_thread_kprintf("calling thread_call_initialize\n");
  	thread_call_initialize();
@@ -10286,7 +10677,7 @@ index 6a6801e..15f3350 100644
  	
  	/*
  	 * Remain on current processor as
-@@ -333,6 +630,10 @@ kernel_bootstrap_thread(void)
+@@ -333,6 +688,10 @@ kernel_bootstrap_thread(void)
  #endif
  
  	vm_kernel_reserved_entry_init();
@@ -10297,7 +10688,7 @@ index 6a6801e..15f3350 100644
  	
  #if MACH_KDP
  	kernel_bootstrap_kprintf("calling kdp_init\n");
-@@ -352,10 +653,26 @@ kernel_bootstrap_thread(void)
+@@ -352,10 +711,26 @@ kernel_bootstrap_thread(void)
  #endif
  
  #ifdef	IOKIT
@@ -10325,7 +10716,7 @@ index 6a6801e..15f3350 100644
  
  #if (defined(__i386__) || defined(__x86_64__)) && NCOPY_WINDOWS > 0
  	/*
-@@ -400,8 +717,19 @@ kernel_bootstrap_thread(void)
+@@ -400,8 +775,19 @@ kernel_bootstrap_thread(void)
  	 *	Start the user bootstrap.
  	 */
  #ifdef	MACH_BSD
@@ -10345,7 +10736,7 @@ index 6a6801e..15f3350 100644
  
          /*
           * Get rid of segments used to bootstrap kext loading. This removes
-@@ -488,7 +816,11 @@ load_context(
+@@ -488,7 +874,11 @@ load_context(
  {
  	processor_t		processor = current_processor();
  
@@ -11638,16 +12029,1205 @@ index 0000000..0238018
 +    }
 +    return 0;
 +}
+diff --git a/xnu/pexpert/arm/pe_mt6580_usb.c b/xnu/pexpert/arm/pe_mt6580_usb.c
+new file mode 100644
+index 0000000..4bc597f
+--- /dev/null
++++ b/xnu/pexpert/arm/pe_mt6580_usb.c
+@@ -0,0 +1,1182 @@
++/*
++ * MT6580 MUSB Peripheral + USB 2.0 CDC-ACM Live Debug Serial Console for A1260.
++ *
++ * Register map and PHY power-on sequence verified against MT6580 kernel7:
++ *   - drivers/phy/mediatek/phy-mt6580-usb.c (USB2 PHY @ 0x11110800)
++ *   - drivers/usb/musb/mediatek.c           (MUSB HDRC @ 0x11100000, W1C IRQs)
++ *   - drivers/clk/mediatek/clk-mt6580-usb.c (TOPCKGEN 0x10000024[13], APMIXED 0x10018140[29:28])
++ *
++ * Exposes standard USB Class 0x02 CDC-ACM (VID 0x1209, PID 0xa126) so Linux
++ * (/dev/ttyACM0) and Windows 10/11 (usbser.sys COM port) bind driverlessly.
++ */
++
++#include <stdint.h>
++#include <string.h>
++#include <mach/boolean.h>
++#include <mach/vm_types.h>
++#include <mach/kern_return.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/kalloc.h>
++#include <pexpert/pexpert.h>
++
++extern uint64_t mach_absolute_time(void);
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void kprintf(const char *fmt, ...);
++extern void panic(const char *string, ...);
++extern boolean_t PE_mt6580_selected(void);
++
++/* BSD helpers in bsd/kern/bsd_init.c */
++extern void a1260_usb_bsd_ps(void (*emit)(const char *s));
++extern void a1260_usb_bsd_thr(const char *match, void (*emit)(const char *s));
++extern int a1260_usb_bsd_kill(int pid, int sig);
++extern int a1260_usb_bsd_write_file(const char *path, const void *data, uint32_t len, uint32_t mode);
++extern void a1260_usb_bsd_sync(void);
++extern int a1260_usb_bsd_stat(const char *path, void (*emit)(const char *s));
++extern void a1260_usb_tty_wakeup(void);
++extern volatile unsigned int a1260_usb_tty_opens;
++
++/* Watchdog control in osfmk/kern/startup.c (disabled by default now that USB console is live; HW WDT still fed) */
++volatile int a1260_wd_disabled = 1;
++
++/* Diagnostic counters visible to watchdog heartbeat */
++volatile unsigned int a1260_usb_resets = 0;
++volatile unsigned int a1260_usb_setups = 0;
++volatile unsigned int a1260_usb_cfg = 0;
++volatile unsigned int a1260_usb_dtr = 0;
++volatile unsigned int a1260_usb_tx = 0;
++volatile unsigned int a1260_usb_rx = 0;
++
++/* Hardware physical bases */
++#define MT6580_TOPCKGEN_PA      0x10000000u
++#define MT6580_APMIXED_PA       0x10018000u
++#define MT6580_MUSB_PA          0x11100000u
++#define MT6580_USBPHY_PAGE_PA   0x11110000u
++#define MT6580_USBPHY_OFF       0x0800u
++
++/* MUSB common register offsets */
++#define MUSB_FADDR              0x00u
++#define MUSB_POWER              0x01u
++#define MUSB_INTRTX             0x02u
++#define MUSB_INTRRX             0x04u
++#define MUSB_INTRTXE            0x06u
++#define MUSB_INTRRXE            0x08u
++#define MUSB_INTRUSB            0x0au
++#define MUSB_INTRUSBE           0x0bu
++#define MUSB_INDEX              0x0eu
++#define MUSB_FIFO0              0x20u
++#define MUSB_DEVCTL             0x60u
++#define MUSB_TXFIFOSZ           0x62u
++#define MUSB_RXFIFOSZ           0x63u
++#define MUSB_TXFIFOADD          0x64u
++#define MUSB_RXFIFOADD          0x66u
++#define MT6580_MUSB_SWRST       0x74u
++#define MUSB_RXTOGEN            0x82u
++#define MUSB_TXTOGEN            0x86u
++#define USB_L1INTS              0xa0u
++#define USB_L1INTM              0xa4u
++
++/* Indexed endpoint registers (base + 0x10) */
++#define MUSB_IDX_TXMAXP         0x10u
++#define MUSB_IDX_CSR0           0x12u
++#define MUSB_IDX_TXCSR          0x12u
++#define MUSB_IDX_RXMAXP         0x14u
++#define MUSB_IDX_RXCSR          0x16u
++#define MUSB_IDX_COUNT0         0x18u
++#define MUSB_IDX_RXCOUNT        0x18u
++
++/* MUSB_POWER bits */
++#define MUSB_POWER_SOFTCONN     0x40u
++#define MUSB_POWER_HSENAB       0x20u
++#define MUSB_POWER_HSMODE       0x10u
++
++/* MUSB_INTRUSB bits */
++#define MUSB_INTR_SUSPEND       0x01u
++#define MUSB_INTR_RESUME        0x02u
++#define MUSB_INTR_RESET         0x04u
++
++/* MUSB_CSR0 bits (peripheral) */
++#define CSR0_RXPKTRDY           0x0001u
++#define CSR0_TXPKTRDY           0x0002u
++#define CSR0_SENTSTALL          0x0004u
++#define CSR0_DATAEND            0x0008u
++#define CSR0_SETUPEND           0x0010u
++#define CSR0_SENDSTALL          0x0020u
++#define CSR0_SVDRXPKTRDY        0x0040u
++#define CSR0_SVDSETUPEND        0x0080u
++
++/* MUSB_TXCSR bits (peripheral) */
++#define TXCSR_TXPKTRDY          0x0001u
++#define TXCSR_FLUSHFIFO         0x0008u
++#define TXCSR_SENDSTALL         0x0010u
++#define TXCSR_SENTSTALL         0x0020u
++#define TXCSR_CLRDATATOG        0x0040u
++#define TXCSR_MODE              0x2000u
++
++/* MUSB_RXCSR bits (peripheral) */
++#define RXCSR_RXPKTRDY          0x0001u
++#define RXCSR_FLUSHFIFO         0x0010u
++#define RXCSR_SENDSTALL         0x0020u
++#define RXCSR_SENTSTALL         0x0040u
++#define RXCSR_CLRDATATOG        0x0080u
++
++/* Endpoints */
++#define EP_BULK_IN              1u  /* 0x81 */
++#define EP_BULK_OUT             2u  /* 0x02 */
++#define EP_INT_IN               3u  /* 0x83 */
++
++/* Mapped MMIO bases */
++static volatile uint8_t *g_musb = NULL;
++static volatile uint8_t *g_phy = NULL;
++static volatile uint32_t *g_topckgen = NULL;
++static volatile uint32_t *g_apmixed = NULL;
++static int g_usb_started = 0;
++static int g_usb_wait_chan = 0;
++
++/* Log ring buffer (64 KiB, captures kprintf from early boot) */
++#define USB_LOG_CAP             65536u
++static char g_log_buf[USB_LOG_CAP];
++static volatile uint32_t g_log_head = 0;
++static volatile uint32_t g_log_tail = 0;
++static volatile int g_log_stream = 1;
++
++/* Direct command reply ring buffer (8 KiB) */
++#define USB_REPLY_CAP           8192u
++static char g_reply_buf[USB_REPLY_CAP];
++static uint32_t g_reply_head = 0;
++static uint32_t g_reply_tail = 0;
++
++/* /dev/ttyUSB0 bridge buffers & state */
++#define USB_TTY_RX_CAP          4096u
++#define USB_TTY_TX_CAP          16384u
++static uint8_t g_tty_rx_buf[USB_TTY_RX_CAP];
++static volatile uint32_t g_tty_rx_head = 0;
++static volatile uint32_t g_tty_rx_tail = 0;
++static uint8_t g_tty_tx_buf[USB_TTY_TX_CAP];
++static volatile uint32_t g_tty_tx_head = 0;
++static volatile uint32_t g_tty_tx_tail = 0;
++static volatile int g_tty_mode = 0;
++
++/* Binary file upload ('put <path> <size> [mode]') state */
++#define USB_PUT_MAX_BYTES       (2u * 1024u * 1024u)
++static int g_put_active = 0;
++static char g_put_path[256];
++static uint32_t g_put_mode = 0755u;
++static uint32_t g_put_want = 0;
++static uint32_t g_put_got = 0;
++static uint8_t *g_put_buf = NULL;
++static uint64_t g_put_deadline = 0;
++
++/* Interactive command line input buffer */
++static char g_cmd_buf[256];
++static unsigned int g_cmd_len = 0;
++static int g_last_was_cr = 0;
++
++/* USB protocol state */
++enum ep0_state_t {
++    EP0_IDLE = 0,
++    EP0_TX_IN,
++    EP0_RX_OUT,
++    EP0_SET_ADDR,
++};
++
++static enum ep0_state_t g_ep0_state = EP0_IDLE;
++static uint8_t g_ep0_tx_buf[128];
++static uint16_t g_ep0_tx_len = 0;
++static uint16_t g_ep0_tx_off = 0;
++static int g_ep0_need_zlp = 0;
++static uint8_t g_ep0_rx_buf[16];
++static uint16_t g_ep0_rx_want = 0;
++static uint16_t g_ep0_rx_got = 0;
++static uint8_t g_ep0_rx_req = 0;
++static uint8_t g_pending_addr = 0;
++static uint8_t g_configured = 0;
++static uint8_t g_dtr = 0;
++static uint8_t g_hs = 1;
++static uint16_t g_bulk_mps = 512;
++static uint8_t g_line_coding[7] = { 0x00, 0xc2, 0x01, 0x00, 0x00, 0x00, 0x08 }; /* 115200 8N1 */
++
++static inline uint8_t musb_r8(uint32_t off) { return *(volatile uint8_t *)(g_musb + off); }
++static inline void musb_w8(uint32_t off, uint8_t v) { *(volatile uint8_t *)(g_musb + off) = v; __asm__ volatile("dsb sy" ::: "memory"); }
++static inline uint16_t musb_r16(uint32_t off) { return *(volatile uint16_t *)(g_musb + off); }
++static inline void musb_w16(uint32_t off, uint16_t v) { *(volatile uint16_t *)(g_musb + off) = v; __asm__ volatile("dsb sy" ::: "memory"); }
++static inline uint32_t musb_r32(uint32_t off) { return *(volatile uint32_t *)(g_musb + off); }
++static inline void musb_w32(uint32_t off, uint32_t v) { *(volatile uint32_t *)(g_musb + off) = v; __asm__ volatile("dsb sy" ::: "memory"); }
++
++static inline uint8_t phy_r8(uint32_t off) { return *(volatile uint8_t *)(g_phy + off); }
++static inline void phy_w8(uint32_t off, uint8_t v) { *(volatile uint8_t *)(g_phy + off) = v; __asm__ volatile("dsb sy" ::: "memory"); }
++static inline void phy_upd(uint32_t off, uint8_t clear, uint8_t set) {
++    phy_w8(off, (uint8_t)((phy_r8(off) & ~clear) | set));
++}
++
++static void usb_udelay(uint32_t us)
++{
++    uint64_t end = mach_absolute_time() + (uint64_t)us * 1000ULL;
++    while (mach_absolute_time() < end) {
++        __asm__ volatile("" ::: "memory");
++    }
++}
++
++/* Hooked from arm_init.c a1260_vm_putc(): IRQ-safe ring buffer append */
++void a1260_usb_putc(char c)
++{
++    uint32_t cpsr;
++    __asm__ volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) :: "memory");
++    uint32_t next = (g_log_head + 1u) & (USB_LOG_CAP - 1u);
++    if (next == g_log_tail)
++        g_log_tail = (g_log_tail + 1u) & (USB_LOG_CAP - 1u);
++    g_log_buf[g_log_head] = c;
++    g_log_head = next;
++    if (!(cpsr & 0x80u))
++        __asm__ volatile("cpsie i" ::: "memory");
++}
++
++/* Exported TTY bridge helpers for /dev/ttyUSB0 in bsd/kern/bsd_init.c */
++uint32_t a1260_usb_tty_rx_avail(void)
++{
++    return (g_tty_rx_head - g_tty_rx_tail) & (USB_TTY_RX_CAP - 1u);
++}
++
++uint32_t a1260_usb_tty_rx_read(uint8_t *dst, uint32_t max_len)
++{
++    uint32_t n = 0;
++    while (n < max_len && g_tty_rx_tail != g_tty_rx_head) {
++        dst[n++] = g_tty_rx_buf[g_tty_rx_tail];
++        g_tty_rx_tail = (g_tty_rx_tail + 1u) & (USB_TTY_RX_CAP - 1u);
++    }
++    return n;
++}
++
++static void usb_tty_rx_push(uint8_t b)
++{
++    uint32_t next = (g_tty_rx_head + 1u) & (USB_TTY_RX_CAP - 1u);
++    if (next == g_tty_rx_tail)
++        return;
++    g_tty_rx_buf[g_tty_rx_head] = b;
++    g_tty_rx_head = next;
++}
++
++uint32_t a1260_usb_tty_tx_space(void)
++{
++    uint32_t used = (g_tty_tx_head - g_tty_tx_tail) & (USB_TTY_TX_CAP - 1u);
++    return (USB_TTY_TX_CAP - 1u) - used;
++}
++
++int a1260_usb_tty_attached(void)
++{
++    return g_configured && g_dtr && g_tty_mode;
++}
++
++static void usb_tty_tx_putc_raw(uint8_t c)
++{
++    uint32_t next = (g_tty_tx_head + 1u) & (USB_TTY_TX_CAP - 1u);
++    if (next == g_tty_tx_tail) {
++        if (!g_configured || !g_dtr || !g_tty_mode)
++            g_tty_tx_tail = (g_tty_tx_tail + 1u) & (USB_TTY_TX_CAP - 1u);
++        else
++            return;
++    }
++    g_tty_tx_buf[g_tty_tx_head] = c;
++    g_tty_tx_head = next;
++}
++
++uint32_t a1260_usb_tty_tx_write(const uint8_t *src, uint32_t len)
++{
++    uint32_t written = 0;
++    uint8_t prev = 0;
++    for (uint32_t i = 0; i < len; ++i) {
++        uint8_t c = src[i];
++        if (g_configured && g_dtr && g_tty_mode) {
++            uint32_t need = (c == '\n' && prev != '\r') ? 2u : 1u;
++            if (a1260_usb_tty_tx_space() < need)
++                break;
++        }
++        if (c == '\n' && prev != '\r')
++            usb_tty_tx_putc_raw('\r');
++        usb_tty_tx_putc_raw(c);
++        prev = c;
++        ++written;
++    }
++    return written;
++}
++
++static void usb_reply_putc(char c)
++{
++    uint32_t next = (g_reply_head + 1u) & (USB_REPLY_CAP - 1u);
++    if (next == g_reply_tail)
++        return; /* drop if reply buffer full */
++    g_reply_buf[g_reply_head] = c;
++    g_reply_head = next;
++}
++
++static void usb_reply_str(const char *s)
++{
++    if (!s)
++        return;
++    while (*s) {
++        if (*s == '\n')
++            usb_reply_putc('\r');
++        usb_reply_putc(*s++);
++    }
++}
++
++static void usb_reply_u32(uint32_t v)
++{
++    char tmp[16];
++    int i = 0;
++    if (v == 0) {
++        usb_reply_putc('0');
++        return;
++    }
++    while (v > 0 && i < 12) {
++        tmp[i++] = (char)('0' + (v % 10u));
++        v /= 10u;
++    }
++    while (i > 0)
++        usb_reply_putc(tmp[--i]);
++}
++
++/* USB Descriptors */
++static const uint8_t k_dev_desc[18] = {
++    18, 0x01,           /* bLength, DEVICE */
++    0x00, 0x02,         /* bcdUSB 2.00 */
++    0x02, 0x00, 0x00,   /* bDeviceClass=CDC, SubClass=0, Protocol=0 */
++    64,                 /* bMaxPacketSize0 */
++    0x09, 0x12,         /* idVendor  = 0x1209 (pid.codes) */
++    0x26, 0xa1,         /* idProduct = 0xa126 (A1260) */
++    0x00, 0x01,         /* bcdDevice = 1.00 */
++    1, 2, 3,            /* iManufacturer, iProduct, iSerialNumber */
++    1                   /* bNumConfigurations */
++};
++
++static const uint8_t k_dev_qual[10] = {
++    10, 0x06,           /* bLength, DEVICE_QUALIFIER */
++    0x00, 0x02,         /* bcdUSB 2.00 */
++    0x02, 0x00, 0x00,   /* Class=CDC */
++    64,                 /* bMaxPacketSize0 */
++    1, 0                /* bNumConfigurations, bReserved */
++};
++
++static uint16_t build_cfg_desc(uint8_t *out, uint8_t desc_type, uint16_t bulk_mps)
++{
++    static const uint8_t tmpl[67] = {
++        /* Configuration Descriptor (9) */
++        9, 0x02, 67, 0, 2, 1, 0, 0xc0, 50,
++        /* Interface 0: CDC Control (9) */
++        9, 0x04, 0, 0, 1, 0x02, 0x02, 0x01, 0,
++        /* CDC Header Functional Descriptor (5) */
++        5, 0x24, 0x00, 0x10, 0x01,
++        /* CDC Call Management Functional Descriptor (5) */
++        5, 0x24, 0x01, 0x00, 0x01,
++        /* CDC ACM Functional Descriptor (4) */
++        4, 0x24, 0x02, 0x02,
++        /* CDC Union Functional Descriptor (5) */
++        5, 0x24, 0x06, 0x00, 0x01,
++        /* Endpoint 3 IN Interrupt (7) */
++        7, 0x05, 0x83, 0x03, 16, 0, 8,
++        /* Interface 1: CDC Data (9) */
++        9, 0x04, 1, 0, 2, 0x0a, 0x00, 0x00, 0,
++        /* Endpoint 1 IN Bulk (7) - offset 53 */
++        7, 0x05, 0x81, 0x02, 0x00, 0x02, 0,
++        /* Endpoint 2 OUT Bulk (7) - offset 60 */
++        7, 0x05, 0x02, 0x02, 0x00, 0x02, 0,
++    };
++    memcpy(out, tmpl, sizeof(tmpl));
++    out[1] = desc_type;
++    out[57] = (uint8_t)(bulk_mps & 0xffu);
++    out[58] = (uint8_t)(bulk_mps >> 8);
++    out[64] = (uint8_t)(bulk_mps & 0xffu);
++    out[65] = (uint8_t)(bulk_mps >> 8);
++    return sizeof(tmpl);
++}
++
++static uint16_t build_str_desc(uint8_t *out, uint8_t idx)
++{
++    if (idx == 0) {
++        out[0] = 4; out[1] = 3; out[2] = 0x09; out[3] = 0x04;
++        return 4;
++    }
++    const char *s = "A1260-iOS";
++    if (idx == 2) s = "A1260 iOS 6.1.3 Debug Serial";
++    else if (idx == 3) s = "A1260-XNU-01";
++    uint16_t n = 0;
++    while (s[n] && n < 48) {
++        out[2 + 2 * n] = (uint8_t)s[n];
++        out[3 + 2 * n] = 0;
++        ++n;
++    }
++    out[0] = (uint8_t)(2 + 2 * n);
++    out[1] = 3;
++    return (uint16_t)(2 + 2 * n);
++}
++
++static void musb_fifo_write(uint8_t ep, const uint8_t *buf, uint16_t len)
++{
++    uint32_t fifo = MUSB_FIFO0 + 4u * (uint32_t)ep;
++    for (uint16_t i = 0; i < len; ++i)
++        musb_w8(fifo, buf[i]);
++}
++
++static void musb_fifo_read(uint8_t ep, uint8_t *buf, uint16_t len)
++{
++    uint32_t fifo = MUSB_FIFO0 + 4u * (uint32_t)ep;
++    for (uint16_t i = 0; i < len; ++i)
++        buf[i] = musb_r8(fifo);
++}
++
++static void musb_configure_endpoints(void)
++{
++    g_hs = (musb_r8(MUSB_POWER) & MUSB_POWER_HSMODE) ? 1 : 0;
++    g_bulk_mps = g_hs ? 512u : 64u;
++
++    /* EP1 IN: Bulk, 512B FIFO at offset 64 (8 * 8) */
++    musb_w8(MUSB_INDEX, EP_BULK_IN);
++    musb_w16(MUSB_IDX_TXMAXP, g_bulk_mps);
++    musb_w8(MUSB_TXFIFOSZ, 6u);         /* 2^(6+3) = 512B */
++    musb_w16(MUSB_TXFIFOADD, 8u);       /* byte offset 64 */
++    musb_w16(MUSB_IDX_TXCSR, TXCSR_MODE | TXCSR_CLRDATATOG | TXCSR_FLUSHFIFO);
++
++    /* EP2 OUT: Bulk, 512B FIFO at offset 576 (72 * 8) */
++    musb_w8(MUSB_INDEX, EP_BULK_OUT);
++    musb_w16(MUSB_IDX_RXMAXP, g_bulk_mps);
++    musb_w8(MUSB_RXFIFOSZ, 6u);         /* 512B */
++    musb_w16(MUSB_RXFIFOADD, 72u);      /* byte offset 576 */
++    musb_w16(MUSB_IDX_RXCSR, RXCSR_CLRDATATOG | RXCSR_FLUSHFIFO);
++
++    /* EP3 IN: Interrupt 16B, 64B FIFO at offset 1088 (136 * 8) */
++    musb_w8(MUSB_INDEX, EP_INT_IN);
++    musb_w16(MUSB_IDX_TXMAXP, 16u);
++    musb_w8(MUSB_TXFIFOSZ, 3u);         /* 64B */
++    musb_w16(MUSB_TXFIFOADD, 136u);     /* byte offset 1088 */
++    musb_w16(MUSB_IDX_TXCSR, TXCSR_MODE | TXCSR_CLRDATATOG | TXCSR_FLUSHFIFO);
++
++    musb_w8(MUSB_INDEX, 0);
++}
++
++static void ep0_send_next(void)
++{
++    musb_w8(MUSB_INDEX, 0);
++    uint16_t rem = (uint16_t)(g_ep0_tx_len - g_ep0_tx_off);
++    uint16_t chunk = rem > 64u ? 64u : rem;
++    if (chunk > 0) {
++        musb_fifo_write(0, g_ep0_tx_buf + g_ep0_tx_off, chunk);
++        g_ep0_tx_off = (uint16_t)(g_ep0_tx_off + chunk);
++    }
++    int done = (g_ep0_tx_off >= g_ep0_tx_len) && !(chunk == 64u && g_ep0_need_zlp);
++    if (done) {
++        musb_w16(MUSB_IDX_CSR0, CSR0_TXPKTRDY | CSR0_DATAEND);
++        g_ep0_state = EP0_IDLE;
++        g_ep0_need_zlp = 0;
++    } else {
++        musb_w16(MUSB_IDX_CSR0, CSR0_TXPKTRDY);
++        g_ep0_state = EP0_TX_IN;
++    }
++}
++
++static void ep0_start_in(const uint8_t *data, uint16_t len, uint16_t wLength)
++{
++    if (len > sizeof(g_ep0_tx_buf))
++        len = sizeof(g_ep0_tx_buf);
++    uint16_t send_len = len < wLength ? len : wLength;
++    memcpy(g_ep0_tx_buf, data, send_len);
++    g_ep0_tx_len = send_len;
++    g_ep0_tx_off = 0;
++    g_ep0_need_zlp = (send_len < wLength) && (send_len > 0) && ((send_len & 63u) == 0);
++    musb_w8(MUSB_INDEX, 0);
++    musb_w16(MUSB_IDX_CSR0, CSR0_SVDRXPKTRDY);
++    ep0_send_next();
++}
++
++static void ep0_handle_setup(const uint8_t setup[8])
++{
++    uint8_t bmReqType = setup[0];
++    uint8_t bReq = setup[1];
++    uint16_t wValue = (uint16_t)setup[2] | ((uint16_t)setup[3] << 8);
++    uint16_t wIndex = (uint16_t)setup[4] | ((uint16_t)setup[5] << 8);
++    uint16_t wLength = (uint16_t)setup[6] | ((uint16_t)setup[7] << 8);
++    (void)wIndex;
++    ++a1260_usb_setups;
++
++    uint8_t req_type = bmReqType & 0x60u;
++    if (req_type == 0x00u) {
++        /* Standard USB Device/Interface/Endpoint Requests */
++        switch (bReq) {
++        case 0x06u: { /* GET_DESCRIPTOR */
++            uint8_t dtype = (uint8_t)(wValue >> 8);
++            uint8_t didx = (uint8_t)(wValue & 0xffu);
++            uint8_t tmp[96];
++            if (dtype == 0x01u) {
++                ep0_start_in(k_dev_desc, sizeof(k_dev_desc), wLength);
++                return;
++            } else if (dtype == 0x02u) {
++                uint16_t n = build_cfg_desc(tmp, 0x02u, g_bulk_mps);
++                ep0_start_in(tmp, n, wLength);
++                return;
++            } else if (dtype == 0x03u) {
++                uint16_t n = build_str_desc(tmp, didx);
++                ep0_start_in(tmp, n, wLength);
++                return;
++            } else if (dtype == 0x06u) {
++                ep0_start_in(k_dev_qual, sizeof(k_dev_qual), wLength);
++                return;
++            } else if (dtype == 0x07u) {
++                uint16_t other_mps = g_hs ? 64u : 512u;
++                uint16_t n = build_cfg_desc(tmp, 0x07u, other_mps);
++                ep0_start_in(tmp, n, wLength);
++                return;
++            }
++            break;
++        }
++        case 0x05u: /* SET_ADDRESS */
++            g_pending_addr = (uint8_t)(wValue & 0x7fu);
++            g_ep0_state = EP0_SET_ADDR;
++            musb_w8(MUSB_INDEX, 0);
++            musb_w16(MUSB_IDX_CSR0, CSR0_SVDRXPKTRDY | CSR0_DATAEND);
++            return;
++        case 0x09u: /* SET_CONFIGURATION */
++            g_configured = (uint8_t)(wValue & 0xffu);
++            a1260_usb_cfg = g_configured;
++            if (g_configured)
++                musb_configure_endpoints();
++            musb_w8(MUSB_INDEX, 0);
++            musb_w16(MUSB_IDX_CSR0, CSR0_SVDRXPKTRDY | CSR0_DATAEND);
++            return;
++        case 0x08u: /* GET_CONFIGURATION */
++            ep0_start_in(&g_configured, 1, wLength);
++            return;
++        case 0x00u: { /* GET_STATUS */
++            uint8_t st[2] = { (bmReqType == 0x80u) ? 0x01u : 0x00u, 0x00u };
++            ep0_start_in(st, 2, wLength);
++            return;
++        }
++        case 0x01u: /* CLEAR_FEATURE */
++        case 0x03u: /* SET_FEATURE */
++            musb_w8(MUSB_INDEX, 0);
++            musb_w16(MUSB_IDX_CSR0, CSR0_SVDRXPKTRDY | CSR0_DATAEND);
++            return;
++        case 0x0au: { /* GET_INTERFACE */
++            uint8_t alt = 0;
++            ep0_start_in(&alt, 1, wLength);
++            return;
++        }
++        case 0x0bu: /* SET_INTERFACE */
++            musb_w8(MUSB_INDEX, 0);
++            musb_w16(MUSB_IDX_CSR0, CSR0_SVDRXPKTRDY | CSR0_DATAEND);
++            return;
++        default:
++            break;
++        }
++    } else if (req_type == 0x20u) {
++        /* CDC-ACM Class Requests */
++        if (bReq == 0x20u && wLength <= sizeof(g_ep0_rx_buf)) { /* SET_LINE_CODING */
++            g_ep0_rx_req = bReq;
++            g_ep0_rx_want = wLength;
++            g_ep0_rx_got = 0;
++            g_ep0_state = EP0_RX_OUT;
++            musb_w8(MUSB_INDEX, 0);
++            musb_w16(MUSB_IDX_CSR0, CSR0_SVDRXPKTRDY);
++            return;
++        } else if (bReq == 0x21u) { /* GET_LINE_CODING */
++            ep0_start_in(g_line_coding, sizeof(g_line_coding), wLength);
++            return;
++        } else if (bReq == 0x22u) { /* SET_CONTROL_LINE_STATE */
++            uint8_t prev_dtr = g_dtr;
++            g_dtr = (uint8_t)(wValue & 1u);
++            a1260_usb_dtr = g_dtr;
++            musb_w8(MUSB_INDEX, 0);
++            musb_w16(MUSB_IDX_CSR0, CSR0_SVDRXPKTRDY | CSR0_DATAEND);
++            if (g_dtr && !prev_dtr) {
++                g_tty_mode = 0;
++                usb_reply_str("\n=== A1260 iOS 6.1.3 XNU Live Debug Console ===\n");
++                usb_reply_str("Type 'sh' for /dev/ttyUSB0 shell, 'help' for kdb commands (wd is OFF by default)\n> ");
++            }
++            return;
++        }
++    }
++
++    /* Unsupported request -> STALL */
++    musb_w8(MUSB_INDEX, 0);
++    musb_w16(MUSB_IDX_CSR0, CSR0_SVDRXPKTRDY | CSR0_SENDSTALL);
++    g_ep0_state = EP0_IDLE;
++}
++
++static void musb_poll_ep0(void)
++{
++    musb_w8(MUSB_INDEX, 0);
++    uint16_t csr0 = musb_r16(MUSB_IDX_CSR0);
++
++    if (csr0 & CSR0_SENTSTALL) {
++        musb_w16(MUSB_IDX_CSR0, (uint16_t)(csr0 & ~CSR0_SENTSTALL));
++        g_ep0_state = EP0_IDLE;
++        csr0 = musb_r16(MUSB_IDX_CSR0);
++    }
++    if (csr0 & CSR0_SETUPEND) {
++        musb_w16(MUSB_IDX_CSR0, CSR0_SVDSETUPEND);
++        g_ep0_state = EP0_IDLE;
++        csr0 = musb_r16(MUSB_IDX_CSR0);
++    }
++
++    if (g_ep0_state == EP0_SET_ADDR) {
++        musb_w8(MUSB_FADDR, g_pending_addr);
++        g_ep0_state = EP0_IDLE;
++    } else if (g_ep0_state == EP0_TX_IN) {
++        if (!(csr0 & CSR0_TXPKTRDY))
++            ep0_send_next();
++        return;
++    } else if (g_ep0_state == EP0_RX_OUT) {
++        if (csr0 & CSR0_RXPKTRDY) {
++            uint16_t cnt = musb_r16(MUSB_IDX_COUNT0) & 0x7fu;
++            uint16_t room = (uint16_t)(sizeof(g_ep0_rx_buf) - g_ep0_rx_got);
++            uint16_t take = cnt < room ? cnt : room;
++            if (take > 0)
++                musb_fifo_read(0, g_ep0_rx_buf + g_ep0_rx_got, take);
++            for (uint16_t i = take; i < cnt; ++i)
++                (void)musb_r8(MUSB_FIFO0);
++            g_ep0_rx_got = (uint16_t)(g_ep0_rx_got + take);
++            if (g_ep0_rx_got >= g_ep0_rx_want) {
++                if (g_ep0_rx_req == 0x20u && g_ep0_rx_got >= 7)
++                    memcpy(g_line_coding, g_ep0_rx_buf, 7);
++                musb_w16(MUSB_IDX_CSR0, CSR0_SVDRXPKTRDY | CSR0_DATAEND);
++                g_ep0_state = EP0_IDLE;
++            } else {
++                musb_w16(MUSB_IDX_CSR0, CSR0_SVDRXPKTRDY);
++            }
++        }
++        return;
++    }
++
++    if (g_ep0_state == EP0_IDLE && (csr0 & CSR0_RXPKTRDY)) {
++        uint16_t cnt = musb_r16(MUSB_IDX_COUNT0) & 0x7fu;
++        if (cnt >= 8u) {
++            uint8_t setup[8];
++            musb_fifo_read(0, setup, 8);
++            for (uint16_t i = 8; i < cnt; ++i)
++                (void)musb_r8(MUSB_FIFO0);
++            ep0_handle_setup(setup);
++        } else {
++            for (uint16_t i = 0; i < cnt; ++i)
++                (void)musb_r8(MUSB_FIFO0);
++            musb_w16(MUSB_IDX_CSR0, CSR0_SVDRXPKTRDY | CSR0_SENDSTALL);
++        }
++    }
++}
++
++static int parse_int(const char *s, int *out)
++{
++    while (*s == ' ') ++s;
++    if (*s < '0' || *s > '9') return 0;
++    int v = 0;
++    while (*s >= '0' && *s <= '9') {
++        v = v * 10 + (*s - '0');
++        ++s;
++    }
++    *out = v;
++    return 1;
++}
++
++static void usb_exec_cmd(char *line)
++{
++    while (*line == ' ') ++line;
++    if (*line == '\0') {
++        usb_reply_str("> ");
++        return;
++    }
++    if (!strcmp(line, "help") || !strcmp(line, "?")) {
++        usb_reply_str("Commands:\n"
++                      "  sh | tty        - attach to /dev/ttyUSB0 userland shell (Ctrl-] to return)\n"
++                      "  put <p> <n> [m] - upload raw binary file (<n> bytes, octal mode [m], default 755)\n"
++                      "  stat <path>     - check file existence, mode, owner & size\n"
++                      "  sync            - flush root HFS+ filesystem to eMMC\n"
++                      "  status          - system, display, touch, eMMC, USB & watchdog stats\n"
++                      "  ps              - list all running processes\n"
++                      "  thr <name|pid>  - dump threads & backtraces for matching process\n"
++                      "  dmesg [filter]  - replay last 4 KiB of kernel log (or grep 64 KiB log)\n"
++                      "  log on | off    - toggle live kprintf streaming\n"
++                      "  wd on | off     - enable/disable 10-min watchdog auto-reboot\n"
++                      "  kill <pid> [sig]- send signal (default 9) to process\n"
++                      "  reboot          - warm reboot back to Android (keeps ramoops)\n");
++    } else if (!strcmp(line, "sh") || !strcmp(line, "tty")) {
++        usb_reply_str("=== Attached to /dev/ttyUSB0 (opens=");
++        usb_reply_u32(a1260_usb_tty_opens);
++        usb_reply_str(", press Ctrl-] to return to kdb>) ===\n");
++        g_tty_mode = 1;
++        /* Nudge shell to print a fresh prompt if it's waiting on read() */
++        usb_tty_rx_push('\n');
++        a1260_usb_tty_wakeup();
++        return;
++    } else if (!strncmp(line, "put ", 4)) {
++        const char *p = line + 4;
++        while (*p == ' ') ++p;
++        unsigned int plen = 0;
++        while (*p && *p != ' ' && plen + 1 < sizeof(g_put_path))
++            g_put_path[plen++] = *p++;
++        g_put_path[plen] = '\0';
++        int sz = 0;
++        if (plen == 0 || g_put_path[0] != '/' || !parse_int(p, &sz) ||
++            sz <= 0 || (uint32_t)sz > USB_PUT_MAX_BYTES) {
++            usb_reply_str("PUT_ERR usage: put </abs/path> <size<=2097152> [octal_mode]\n> ");
++            return;
++        }
++        while (*p == ' ') ++p;
++        while (*p >= '0' && *p <= '9') ++p;
++        while (*p == ' ') ++p;
++        uint32_t mode = 0755u;
++        if (*p >= '0' && *p <= '7') {
++            mode = 0;
++            while (*p >= '0' && *p <= '7') {
++                mode = (mode << 3) | (uint32_t)(*p - '0');
++                ++p;
++            }
++        }
++        if (g_put_buf) {
++            kfree(g_put_buf, g_put_want);
++            g_put_buf = NULL;
++        }
++        g_put_buf = (uint8_t *)kalloc((vm_size_t)sz);
++        if (!g_put_buf) {
++            usb_reply_str("PUT_ERR kalloc failed\n> ");
++            return;
++        }
++        g_put_want = (uint32_t)sz;
++        g_put_got = 0;
++        g_put_mode = mode;
++        g_put_active = 1;
++        g_put_deadline = mach_absolute_time() + 15ULL * 1000000000ULL;
++        usb_reply_str("READY ");
++        usb_reply_u32(g_put_want);
++        usb_reply_str("\n");
++        return;
++    } else if (!strcmp(line, "status")) {
++        extern unsigned int vm_page_free_count;
++        extern volatile unsigned int a1260_fb_presented_frames;
++        extern volatile unsigned int a1260_emmc_wr_sectors, a1260_touch_seq, a1260_touch_err;
++        usb_reply_str("free_pages="); usb_reply_u32(vm_page_free_count);
++        usb_reply_str(" fb_frames="); usb_reply_u32(a1260_fb_presented_frames);
++        usb_reply_str(" emmc_wr="); usb_reply_u32(a1260_emmc_wr_sectors);
++        usb_reply_str(" touch="); usb_reply_u32(a1260_touch_seq);
++        usb_reply_str(" (err="); usb_reply_u32(a1260_touch_err);
++        usb_reply_str(")\nusb: speed="); usb_reply_str(g_hs ? "HS(512)" : "FS(64)");
++        usb_reply_str(" resets="); usb_reply_u32(a1260_usb_resets);
++        usb_reply_str(" setups="); usb_reply_u32(a1260_usb_setups);
++        usb_reply_str(" tx="); usb_reply_u32(a1260_usb_tx);
++        usb_reply_str(" rx="); usb_reply_u32(a1260_usb_rx);
++        usb_reply_str(" tty_opens="); usb_reply_u32(a1260_usb_tty_opens);
++        usb_reply_str(" log="); usb_reply_str(g_log_stream ? "on" : "off");
++        usb_reply_str(" wd="); usb_reply_str(a1260_wd_disabled ? "off" : "on");
++        usb_reply_str("\n");
++    } else if (!strcmp(line, "ps")) {
++        a1260_usb_bsd_ps(usb_reply_str);
++    } else if (!strncmp(line, "thr ", 4)) {
++        const char *arg = line + 4;
++        while (*arg == ' ') ++arg;
++        if (*arg)
++            a1260_usb_bsd_thr(arg, usb_reply_str);
++        else
++            usb_reply_str("usage: thr <name|pid>\n");
++    } else if (!strcmp(line, "sync")) {
++        a1260_usb_bsd_sync();
++        usb_reply_str("sync OK\n");
++    } else if (!strncmp(line, "stat ", 5)) {
++        const char *arg = line + 5;
++        while (*arg == ' ') ++arg;
++        if (*arg)
++            (void)a1260_usb_bsd_stat(arg, usb_reply_str);
++        else
++            usb_reply_str("usage: stat </path>\n");
++    } else if (!strcmp(line, "dmesg") || !strncmp(line, "dmesg ", 6)) {
++        const char *flt = (!strncmp(line, "dmesg ", 6)) ? (line + 6) : NULL;
++        while (flt && *flt == ' ') ++flt;
++        uint32_t head = g_log_head;
++        uint32_t tail = g_log_tail;
++        uint32_t avail = (head - tail) & (USB_LOG_CAP - 1u);
++        if (flt && *flt) {
++            uint32_t flen = (uint32_t)strlen(flt);
++            char lbuf[256];
++            uint32_t llen = 0;
++            uint32_t pos = (head - avail) & (USB_LOG_CAP - 1u);
++            for (uint32_t i = 0; i < avail; ++i) {
++                char c = g_log_buf[(pos + i) & (USB_LOG_CAP - 1u)];
++                if (c == '\n' || llen + 1 >= sizeof(lbuf)) {
++                    lbuf[llen] = '\0';
++                    int hit = 0;
++                    for (uint32_t k = 0; k + flen <= llen; ++k) {
++                        if (!strncmp(lbuf + k, flt, flen)) { hit = 1; break; }
++                    }
++                    if (hit) {
++                        usb_reply_str(lbuf);
++                        usb_reply_str("\n");
++                    }
++                    llen = 0;
++                } else if (c != '\r') {
++                    lbuf[llen++] = c;
++                }
++            }
++        } else {
++            uint32_t show = avail > 4096u ? 4096u : avail;
++            uint32_t pos = (head - show) & (USB_LOG_CAP - 1u);
++            for (uint32_t i = 0; i < show; ++i) {
++                char c = g_log_buf[(pos + i) & (USB_LOG_CAP - 1u)];
++                if (c == '\n') usb_reply_putc('\r');
++                usb_reply_putc(c);
++            }
++            usb_reply_str("\n");
++        }
++    } else if (!strcmp(line, "log on")) {
++        g_log_stream = 1;
++        usb_reply_str("live log streaming ON\n");
++    } else if (!strcmp(line, "log off")) {
++        g_log_stream = 0;
++        usb_reply_str("live log streaming OFF\n");
++    } else if (!strcmp(line, "wd off")) {
++        a1260_wd_disabled = 1;
++        usb_reply_str("10-min watchdog DISABLED (HW WDT still fed)\n");
++    } else if (!strcmp(line, "wd on")) {
++        a1260_wd_disabled = 0;
++        usb_reply_str("10-min watchdog ENABLED\n");
++    } else if (!strncmp(line, "kill ", 5)) {
++        int pid = 0, sig = 9;
++        const char *p = line + 5;
++        if (parse_int(p, &pid)) {
++            while (*p == ' ') ++p;
++            while (*p >= '0' && *p <= '9') ++p;
++            (void)parse_int(p, &sig);
++            int rc = a1260_usb_bsd_kill(pid, sig);
++            usb_reply_str("kill("); usb_reply_u32((uint32_t)pid);
++            usb_reply_str(", "); usb_reply_u32((uint32_t)sig);
++            usb_reply_str(") -> "); usb_reply_u32((uint32_t)(rc < 0 ? -rc : rc));
++            usb_reply_str(rc == 0 ? " OK\n" : " ERR\n");
++        } else {
++            usb_reply_str("usage: kill <pid> [sig]\n");
++        }
++    } else if (!strcmp(line, "reboot")) {
++        a1260_usb_bsd_sync();
++        usb_reply_str("Synced rootfs. Rebooting to Android...\n");
++        /* Drain reply before panic-reboot */
++        for (int tries = 0; tries < 50 && g_reply_tail != g_reply_head; ++tries) {
++            musb_w8(MUSB_INDEX, EP_BULK_IN);
++            if (!(musb_r16(MUSB_IDX_TXCSR) & TXCSR_TXPKTRDY)) {
++                uint8_t pkt[64];
++                uint16_t n = 0;
++                while (n < sizeof(pkt) && g_reply_tail != g_reply_head) {
++                    pkt[n++] = (uint8_t)g_reply_buf[g_reply_tail];
++                    g_reply_tail = (g_reply_tail + 1u) & (USB_REPLY_CAP - 1u);
++                }
++                if (n > 0) {
++                    musb_fifo_write(EP_BULK_IN, pkt, n);
++                    musb_w16(MUSB_IDX_TXCSR, TXCSR_MODE | TXCSR_TXPKTRDY);
++                }
++            }
++            usb_udelay(1000);
++        }
++        panic("A1260: USB console reboot requested");
++    } else {
++        usb_reply_str("unknown command: ");
++        usb_reply_str(line);
++        usb_reply_str(" (type 'help')\n");
++    }
++    usb_reply_str("> ");
++}
++
++static void musb_poll_bulk_rx(void)
++{
++    if (!g_configured)
++        return;
++    musb_w8(MUSB_INDEX, EP_BULK_OUT);
++    uint16_t rxcsr = musb_r16(MUSB_IDX_RXCSR);
++    if (!(rxcsr & RXCSR_RXPKTRDY))
++        return;
++    uint16_t cnt = musb_r16(MUSB_IDX_RXCOUNT) & 0x1fffu;
++    uint8_t buf[512];
++    uint16_t take = cnt > sizeof(buf) ? sizeof(buf) : cnt;
++    musb_fifo_read(EP_BULK_OUT, buf, take);
++    for (uint16_t i = take; i < cnt; ++i)
++        (void)musb_r8(MUSB_FIFO0 + 4u * EP_BULK_OUT);
++    musb_w16(MUSB_IDX_RXCSR, (uint16_t)(rxcsr & ~RXCSR_RXPKTRDY));
++    a1260_usb_rx += take;
++
++    if (g_put_active) {
++        uint32_t rem = g_put_want - g_put_got;
++        uint32_t copy = take < rem ? take : rem;
++        if (copy > 0) {
++            memcpy(g_put_buf + g_put_got, buf, copy);
++            g_put_got += copy;
++            g_put_deadline = mach_absolute_time() + 10ULL * 1000000000ULL;
++        }
++        if (g_put_got >= g_put_want) {
++            g_put_active = 0;
++            int err = a1260_usb_bsd_write_file(g_put_path, g_put_buf, g_put_want, g_put_mode);
++            kfree(g_put_buf, g_put_want);
++            g_put_buf = NULL;
++            if (err == 0) {
++                usb_reply_str("PUT_OK ");
++                usb_reply_u32(g_put_want);
++                usb_reply_str(" ");
++                usb_reply_str(g_put_path);
++                usb_reply_str("\n> ");
++            } else {
++                usb_reply_str("PUT_ERR errno=");
++                usb_reply_u32((uint32_t)(err < 0 ? -err : err));
++                usb_reply_str(" ");
++                usb_reply_str(g_put_path);
++                usb_reply_str("\n> ");
++            }
++        }
++        return;
++    }
++
++    if (g_tty_mode) {
++        int pushed = 0;
++        for (uint16_t i = 0; i < take; ++i) {
++            uint8_t b = buf[i];
++            if (b == 0x1du) { /* Ctrl-] returns to kdb> */
++                g_tty_mode = 0;
++                usb_reply_str("\n[detached from /dev/ttyUSB0 -> kdb>]\n> ");
++                break;
++            }
++            usb_tty_rx_push(b);
++            pushed = 1;
++        }
++        if (pushed)
++            a1260_usb_tty_wakeup();
++        return;
++    }
++
++    for (uint16_t i = 0; i < take; ++i) {
++        char c = (char)buf[i];
++        if (c == '\n' && g_last_was_cr) {
++            g_last_was_cr = 0;
++            continue;
++        }
++        g_last_was_cr = (c == '\r');
++        if (c == '\r' || c == '\n') {
++            usb_reply_str("\n");
++            g_cmd_buf[g_cmd_len] = '\0';
++            g_cmd_len = 0;
++            usb_exec_cmd(g_cmd_buf);
++            if (g_put_active || g_tty_mode)
++                break;
++        } else if (c == 0x7f || c == '\b') {
++            if (g_cmd_len > 0) {
++                --g_cmd_len;
++                usb_reply_str("\b \b");
++            }
++        } else if (c >= 0x20 && c < 0x7f) {
++            if (g_cmd_len + 1 < sizeof(g_cmd_buf)) {
++                g_cmd_buf[g_cmd_len++] = c;
++                usb_reply_putc(c);
++            }
++        }
++    }
++}
++
++static int musb_poll_bulk_tx(void)
++{
++    if (!g_configured || !g_dtr)
++        return 0;
++    musb_w8(MUSB_INDEX, EP_BULK_IN);
++    uint16_t txcsr = musb_r16(MUSB_IDX_TXCSR);
++    if (txcsr & TXCSR_TXPKTRDY)
++        return 0;
++
++    uint8_t pkt[512];
++    uint16_t limit = g_bulk_mps < sizeof(pkt) ? g_bulk_mps : (uint16_t)sizeof(pkt);
++    uint16_t n = 0;
++
++    /* Priority 1: direct kdb replies & banners */
++    while (n < limit && g_reply_tail != g_reply_head) {
++        pkt[n++] = (uint8_t)g_reply_buf[g_reply_tail];
++        g_reply_tail = (g_reply_tail + 1u) & (USB_REPLY_CAP - 1u);
++    }
++
++    /* Priority 2: /dev/ttyUSB0 output when attached in TTY mode */
++    if (n == 0 && g_tty_mode) {
++        while (n < limit && g_tty_tx_tail != g_tty_tx_head) {
++            pkt[n++] = g_tty_tx_buf[g_tty_tx_tail];
++            g_tty_tx_tail = (g_tty_tx_tail + 1u) & (USB_TTY_TX_CAP - 1u);
++        }
++    }
++
++    /* Priority 3: live kprintf stream (only when in kdb mode, not during put/tty) */
++    if (n == 0 && !g_tty_mode && !g_put_active && g_log_stream) {
++        while (n + 1u < limit && g_log_tail != g_log_head) {
++            char c = g_log_buf[g_log_tail];
++            g_log_tail = (g_log_tail + 1u) & (USB_LOG_CAP - 1u);
++            if (c == '\n')
++                pkt[n++] = '\r';
++            pkt[n++] = (uint8_t)c;
++        }
++    }
++
++    if (n == 0)
++        return 0;
++
++    musb_fifo_write(EP_BULK_IN, pkt, n);
++    musb_w16(MUSB_IDX_TXCSR, TXCSR_MODE | TXCSR_TXPKTRDY);
++    a1260_usb_tx += n;
++    return 1;
++}
++
++static int musb_poll_once(void)
++{
++    int activity = 0;
++
++    /* MediaTek MUSB interrupts are W1C */
++    uint8_t intrusb = musb_r8(MUSB_INTRUSB);
++    if (intrusb) {
++        musb_w8(MUSB_INTRUSB, intrusb);
++        activity = 1;
++        if (intrusb & MUSB_INTR_RESET) {
++            ++a1260_usb_resets;
++            g_pending_addr = 0;
++            g_configured = 0;
++            g_dtr = 0;
++            a1260_usb_cfg = 0;
++            a1260_usb_dtr = 0;
++            g_ep0_state = EP0_IDLE;
++            musb_w8(MUSB_INDEX, 0);
++            musb_w8(MUSB_FADDR, 0);
++            musb_configure_endpoints();
++        }
++    }
++
++    uint16_t intrtx = musb_r16(MUSB_INTRTX);
++    if (intrtx) {
++        musb_w16(MUSB_INTRTX, intrtx);
++        activity = 1;
++    }
++
++    uint16_t intrrx = musb_r16(MUSB_INTRRX);
++    if (intrrx) {
++        musb_w16(MUSB_INTRRX, intrrx);
++        activity = 1;
++    }
++
++    /* Always check EP0 CSR0 directly in case an event arrived between polls */
++    musb_w8(MUSB_INDEX, 0);
++    if ((intrtx & 1u) || (musb_r16(MUSB_IDX_CSR0) & (CSR0_RXPKTRDY | CSR0_SETUPEND | CSR0_SENTSTALL)) ||
++        g_ep0_state != EP0_IDLE) {
++        musb_poll_ep0();
++        activity = 1;
++    }
++
++    if (g_put_active && mach_absolute_time() > g_put_deadline) {
++        g_put_active = 0;
++        if (g_put_buf) {
++            kfree(g_put_buf, g_put_want);
++            g_put_buf = NULL;
++        }
++        usb_reply_str("PUT_TIMEOUT\n> ");
++    }
++
++    if (g_configured) {
++        musb_poll_bulk_rx();
++        if (musb_poll_bulk_tx())
++            activity = 1;
++    }
++
++    return activity;
++}
++
++static void mt6580_usb_hw_init(void)
++{
++    /* Enable CLK_MT6580_TOP_USB (0x10000024 bit 13 clear-to-enable) */
++    if (g_topckgen) {
++        g_topckgen[0x24u / 4u] &= ~(1u << 13);
++        __asm__ volatile("dsb sy" ::: "memory");
++    }
++    /* Enable APMIXED UNIV48M (bit 29) & USB48M (bit 28) at 0x10018140 */
++    if (g_apmixed) {
++        g_apmixed[0x140u / 4u] |= (3u << 28);
++        __asm__ volatile("dsb sy" ::: "memory");
++    }
++    usb_udelay(100);
++
++    /* Power on MT6580 USB2 PHY (exact sequence from kernel7 phy-mt6580-usb.c) */
++    phy_upd(0x1du, 0x10u, 0x00u);
++    phy_upd(0x6bu, 0x04u, 0x00u);
++    phy_upd(0x6eu, 0x01u, 0x00u);
++    phy_upd(0x21u, 0x03u, 0x00u);
++    phy_upd(0x68u, 0xf4u, 0x00u);
++    phy_upd(0x69u, 0x3cu, 0x00u);
++    phy_upd(0x6au, 0xbeu, 0x00u);
++    phy_upd(0x1au, 0x80u, 0x10u);
++    phy_upd(0x22u, 0x03u, 0x04u);
++    phy_upd(0x18u, 0x08u, 0x06u);
++    usb_udelay(1000);
++    /* Force device-mode VBUS/session validity */
++    phy_upd(0x6cu, 0x10u, 0x2fu);
++    phy_upd(0x6du, 0x00u, 0x3fu);
++    /* Default HS slew rate = 4 (vendor default) */
++    phy_w8(0x15u, 4u << 4);
++
++    /* Soft-disconnect first so host drops LK fastboot cleanly */
++    musb_w8(MUSB_POWER, (uint8_t)(musb_r8(MUSB_POWER) & ~MUSB_POWER_SOFTCONN));
++    musb_w8(MUSB_DEVCTL, (uint8_t)(musb_r8(MUSB_DEVCTL) & ~0x01u));
++    /* MediaTek MUSB software reset + toggle enable */
++    musb_w16(MT6580_MUSB_SWRST, (uint16_t)(musb_r16(MT6580_MUSB_SWRST) | 0x03u));
++    musb_w16(MUSB_TXTOGEN, 0xffffu);
++    musb_w16(MUSB_RXTOGEN, 0xffffu);
++    /* Keep GIC SPI 32 masked (polled mode), enable internal status latches */
++    musb_w32(USB_L1INTM, 0u);
++    musb_w16(MUSB_INTRTXE, 0x000fu);
++    musb_w16(MUSB_INTRRXE, 0x0004u);
++    musb_w8(MUSB_INTRUSBE, 0x07u);
++    /* Clear stale W1C flags */
++    musb_w16(MUSB_INTRTX, musb_r16(MUSB_INTRTX));
++    musb_w16(MUSB_INTRRX, musb_r16(MUSB_INTRRX));
++    musb_w8(MUSB_INTRUSB, musb_r8(MUSB_INTRUSB));
++    musb_w8(MUSB_FADDR, 0u);
++    musb_configure_endpoints();
++
++    /* Hold D+ disconnected for 60 ms, then attach in High-Speed peripheral mode */
++    usb_udelay(60000);
++    musb_w8(MUSB_POWER, MUSB_POWER_HSENAB | MUSB_POWER_SOFTCONN);
++
++    kprintf("A1260 USB: MT6580 MUSB CDC-ACM online (VID=1209 PID=a126 power=0x%02x devctl=0x%02x)\n",
++            (unsigned)musb_r8(MUSB_POWER), (unsigned)musb_r8(MUSB_DEVCTL));
++}
++
++static void mt6580_usb_thread(void *param __unused, wait_result_t wr __unused)
++{
++    mt6580_usb_hw_init();
++    for (;;) {
++        int burst = 0;
++        while (burst < 32 && musb_poll_once())
++            ++burst;
++        uint32_t poll_ms = g_configured ? 2u : 1u;
++        assert_wait_timeout((event_t)&g_usb_wait_chan, THREAD_UNINT, poll_ms, 1000 * NSEC_PER_USEC);
++        thread_block(THREAD_CONTINUE_NULL);
++    }
++}
++
++void a1260_mt6580_usb_start(void)
++{
++    if (g_usb_started || !PE_mt6580_selected())
++        return;
++    int disable = 0;
++    if (PE_parse_boot_argn("a1260_no_usb", &disable, sizeof(disable)) && disable)
++        return;
++
++    vm_offset_t musb_va = ml_io_map(MT6580_MUSB_PA, 0x1000u);
++    vm_offset_t phy_va = ml_io_map(MT6580_USBPHY_PAGE_PA, 0x1000u);
++    vm_offset_t top_va = ml_io_map(MT6580_TOPCKGEN_PA, 0x1000u);
++    vm_offset_t apm_va = ml_io_map(MT6580_APMIXED_PA, 0x1000u);
++    if (!musb_va || !phy_va) {
++        kprintf("A1260 USB: ml_io_map failed (musb=%x phy=%x)\n", (unsigned)musb_va, (unsigned)phy_va);
++        return;
++    }
++
++    g_musb = (volatile uint8_t *)(uintptr_t)musb_va;
++    g_phy = (volatile uint8_t *)(uintptr_t)(phy_va + MT6580_USBPHY_OFF);
++    g_topckgen = (volatile uint32_t *)(uintptr_t)top_va;
++    g_apmixed = (volatile uint32_t *)(uintptr_t)apm_va;
++    g_usb_started = 1;
++
++    thread_t th = THREAD_NULL;
++    /* Priority 95 = MAXPRI_KERNEL so EP0 enumeration is never starved during boot */
++    if (kernel_thread_start_priority(mt6580_usb_thread, NULL, 95, &th) == KERN_SUCCESS) {
++        thread_deallocate(th);
++    } else {
++        kprintf("A1260 USB: kernel_thread_start_priority failed\n");
++    }
++}
 diff --git a/xnu/pexpert/conf/files.arm b/xnu/pexpert/conf/files.arm
-index 8cc0ba3..f6c4cc8 100644
+index 8cc0ba3..288386d 100644
 --- a/xnu/pexpert/conf/files.arm
 +++ b/xnu/pexpert/conf/files.arm
-@@ -8,6 +8,8 @@ pexpert/arm/common/pe_socsupport.c	standard
+@@ -8,6 +8,9 @@ pexpert/arm/common/pe_socsupport.c	standard
  pexpert/arm/common/pe_armsupport.c	standard
  pexpert/arm/common/pe_identify_machine.c	standard
  pexpert/arm/pe_realview.c		standard
 +pexpert/arm/pe_mt6580.c			standard
 +pexpert/arm/pe_mt6580_msdc.c		standard
++pexpert/arm/pe_mt6580_usb.c		standard
  pexpert/arm/pe_qsd8250_leo.c standard
  pexpert/arm/leo_qsd8250_timer.c standard
  pexpert/arm/pe_omap3430.c		standard
