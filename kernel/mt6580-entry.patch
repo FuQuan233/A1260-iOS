@@ -84,7 +84,7 @@ index 7c74a98..50c2504 100644
      /*
       * Call the trampoline.
 diff --git a/xnu/bsd/dev/arm/unix_syscalls.c b/xnu/bsd/dev/arm/unix_syscalls.c
-index 72d840a..97ae79d 100644
+index 72d840a..a1b9686 100644
 --- a/xnu/bsd/dev/arm/unix_syscalls.c
 +++ b/xnu/bsd/dev/arm/unix_syscalls.c
 @@ -97,6 +97,7 @@
@@ -648,7 +648,7 @@ index 72d840a..97ae79d 100644
      } else if(error != EJUSTRETURN) {
          if(error) {
              state->r[0] = error;
-@@ -550,7 +978,8 @@ void unix_syscall_return(int error)
+@@ -550,9 +978,11 @@ void unix_syscall_return(int error)
      AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
  
      if (error == ERESTART) {
@@ -657,7 +657,10 @@ index 72d840a..97ae79d 100644
 +        state->pc -= (state->cpsr & 0x20) ? 2 : 4;
      } else if(error != EJUSTRETURN) {
          if(error) {
++            state->cpsr |= (1 << 29);  /* C-bit signals syscall error to ARM userland */
              state->r[0] = error;
+         } else { /* Not error. */
+             switch(callp->sy_return_type) {
 diff --git a/xnu/bsd/kern/bsd_init.c b/xnu/bsd/kern/bsd_init.c
 index 64ccc6b..7ce3c80 100644
 --- a/xnu/bsd/kern/bsd_init.c
@@ -2587,30 +2590,19 @@ index fe58338..d24fdf7 100644
  
  /*
   * Allowable posix_spawn() file actions
-diff --git a/xnu/bsd/vfs/vfs_lookup.c b/xnu/bsd/vfs/vfs_lookup.c
-index f5ba4f8..6d093bf 100644
---- a/xnu/bsd/vfs/vfs_lookup.c
-+++ b/xnu/bsd/vfs/vfs_lookup.c
-@@ -256,6 +256,19 @@ retry_copy:
- 	if (error)
- 	        goto error_out;
- 
-+#if BOARD_CONFIG_ARMPBA8 && A1260_ENTRY_CHECK == 14
-+	/* MT6580 has no AppleEmbeddedAudio hardware; VirtualAudio.plugin deadlocks
-+	 * CoreMedia/CoreAudio inside mediaserverd and triggers 15s FigRPCTimeout
-+	 * self-SIGKILL in SpringBoard/voiced/assistantd. Returning ENOENT lets
-+	 * CoreAudio fall back cleanly to Apple's NullHALPlugin.pdev. */
-+	if (p && p->p_comm[0] == 'm' && strncmp(p->p_comm, "mediaserverd", 12) == 0 &&
-+	    ndp->ni_pathlen >= 48 &&
-+	    strncmp(cnp->cn_pnbuf, "/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin", 47) == 0) {
-+		error = ENOENT;
-+		goto error_out;
-+	}
-+#endif
-+
- #if CONFIG_VOLFS
-  	/*
- 	 * Check for legacy volfs style pathnames.
+diff --git a/xnu/bsd/sys/user.h b/xnu/bsd/sys/user.h
+index 08f1ea3..50f5603 100644
+--- a/xnu/bsd/sys/user.h
++++ b/xnu/bsd/sys/user.h
+@@ -115,7 +115,7 @@ struct uthread {
+ #ifndef __arm__
+ 	u_int64_t uu_arg[8]; /* arguments to current system call */
+ #else
+-    u_int32_t uu_arg[8]; /* ARM uses a 32-bit syscall ABI */
++    u_int32_t uu_arg[12]; /* ARM uses a 32-bit syscall ABI (up to 11 words, e.g. psynch_cvwait) */
+ #endif
+ 	int	*uu_ap;			/* pointer to arglist */
+     int uu_rval[2];
 diff --git a/xnu/bsd/vfs/vnode_if.sh b/xnu/bsd/vfs/vnode_if.sh
 old mode 100644
 new mode 100755
@@ -2654,10 +2646,10 @@ diff --git a/xnu/config/newvers.pl b/xnu/config/newvers.pl
 old mode 100644
 new mode 100755
 diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp
-index 0c14785..3c58b6d 100644
+index 0c14785..490f1a0 100644
 --- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp
 +++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp
-@@ -32,8 +32,11 @@ extern void ios7leo_register_hid_touch(IOService *platform);
+@@ -32,8 +32,13 @@ extern void ios7leo_register_hid_touch(IOService *platform);
  extern "C" void ios7leo_prepare_log_reader(void);
  #endif
  #if BOARD_CONFIG_ARMPBA8
@@ -2665,11 +2657,13 @@ index 0c14785..3c58b6d 100644
  extern void ios7lab_register_display(IOService *platform);
  extern void ios7lab_register_hid_touch(IOService *platform);
 +extern void mt6580_register_mali_gpu(IOService *platform);
++extern "C" void mt6580_register_pmic(IOService *platform);
++extern "C" void mt6580_register_audio(IOService *platform);
 +extern "C" void mt6580_register_wifi(IOService *platform);
  extern void ios7lab_register_sd(IOService *platform);
  #endif
  
-@@ -79,9 +82,16 @@ bool AppleARMPE::start(IOService * provider)
+@@ -79,9 +84,18 @@ bool AppleARMPE::start(IOService * provider)
          populate_model_name("Power Macintosh");
  
  #if BOARD_CONFIG_ARMPBA8
@@ -2677,9 +2671,11 @@ index 0c14785..3c58b6d 100644
 -    ios7lab_register_hid_touch(this);
 -    ios7lab_register_sd(this);
 +    if (PE_mt6580_selected()) {
++        mt6580_register_pmic(this);
 +        ios7lab_register_display(this);
 +        ios7lab_register_hid_touch(this);
 +        mt6580_register_mali_gpu(this);
++        mt6580_register_audio(this);
 +        mt6580_register_wifi(this);
 +    } else {
 +        ios7lab_register_display(this);
@@ -2689,7 +2685,7 @@ index 0c14785..3c58b6d 100644
  #endif
  #if defined(BOARD_CONFIG_QSD8250_LEO)
      ios7leo_register_display(this);
-@@ -110,6 +120,19 @@ IOService *AppleARMPE::probe(IOService * provider, SInt32 * score)
+@@ -110,6 +124,19 @@ IOService *AppleARMPE::probe(IOService * provider, SInt32 * score)
  
  bool AppleARMPE::getMachineName(char *name, int maxLength)
  {
@@ -2709,7 +2705,7 @@ index 0c14785..3c58b6d 100644
      OSData *        prop;
      bool        ok = false;
  
-@@ -124,3 +147,20 @@ bool AppleARMPE::getMachineName(char *name, int maxLength)
+@@ -124,3 +151,20 @@ bool AppleARMPE::getMachineName(char *name, int maxLength)
      
      return(true);
  }
@@ -6202,10 +6198,14 @@ index 8c54055..43e269a 100644
            PE_state.video.v_width, PE_state.video.v_height,
            PE_state.video.v_rowBytes, PE_state.video.v_depth);
 diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabHIDTouch.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabHIDTouch.cpp
-index 961841b..43316d2 100644
+index 961841b..382683d 100644
 --- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabHIDTouch.cpp
 +++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabHIDTouch.cpp
-@@ -22,7 +22,57 @@
+@@ -19,10 +19,61 @@
+ #include <libkern/c++/OSString.h>
+ #include "IOS7LabHIDWire.h"
+ #include "IOS7LabPS2StreamPoll.h"
++#include "MT6580PMIC.h"
  extern "C" {
  #include <pexpert/pexpert.h>
  #include <mach/mach_time.h>
@@ -6263,7 +6263,7 @@ index 961841b..43316d2 100644
  }
  
  #if BOARD_CONFIG_ARMPBA8
-@@ -31,6 +81,10 @@ class IOS7LabHIDQueue : public IOSharedDataQueue {
+@@ -31,6 +82,10 @@ class IOS7LabHIDQueue : public IOSharedDataQueue {
  public:
      UInt32 readerHead(void) const { return dataQueue ? dataQueue->head : 0; }
      UInt32 writerTail(void) const { return dataQueue ? dataQueue->tail : 0; }
@@ -6274,7 +6274,7 @@ index 961841b..43316d2 100644
      bool sane(void) const {
          return dataQueue && dataQueue->queueSize==4096 &&
              dataQueue->head<=4096 && dataQueue->tail<=4096 &&
-@@ -42,8 +96,10 @@ class IOHIDEventService : public IOService {
+@@ -42,8 +97,10 @@ class IOHIDEventService : public IOService {
      OSDeclareDefaultStructors(IOHIDEventService)
      IOMemoryDescriptor *device,*queueMemory;
      IOMemoryMap *mapping;
@@ -6286,7 +6286,7 @@ index 961841b..43316d2 100644
      IOWorkLoop *loop;
      IOTimerEventSource *timer;
      IOS7LabHIDQueue *queue;
-@@ -52,9 +108,31 @@ class IOHIDEventService : public IOService {
+@@ -52,9 +109,31 @@ class IOHIDEventService : public IOService {
      IOS7LabPS2PollState pollState;
      unsigned packetLogs;
      IOS7LabHIDPacket pendingPacket,lastPacket;
@@ -6320,7 +6320,7 @@ index 961841b..43316d2 100644
      static void tick(OSObject *owner,IOTimerEventSource *source);
      void poll(void);
  public:
-@@ -91,10 +169,193 @@ OSDefineMetaClassAndStructors(IOS7LabHIDTouchClient,IOUserClient)
+@@ -91,10 +170,182 @@ OSDefineMetaClassAndStructors(IOS7LabHIDTouchClient,IOUserClient)
  bool IOHIDEventService::init(OSDictionary *dictionary)
  {
      if(!IOService::init(dictionary))return false;
@@ -6359,22 +6359,11 @@ index 961841b..43316d2 100644
 +}
 +bool IOHIDEventService::mt6580PwrapRead(uint16_t reg, uint16_t *out)
 +{
-+    uint32_t rdata=0;
-+    if(!mt6580PwrapWait(0U,0))return false;
-+    pwrapRegs[0x9c/4]=(((uint32_t)reg>>1)<<16);
-+    __sync_synchronize();
-+    if(!mt6580PwrapWait(6U,&rdata))return false;
-+    pwrapRegs[0xa4/4]=1U;
-+    __sync_synchronize();
-+    if(out)*out=(uint16_t)(rdata&0xffffU);
-+    return true;
++    return a1260_pwrap_read(reg, out);
 +}
 +bool IOHIDEventService::mt6580PwrapWrite(uint16_t reg, uint16_t val)
 +{
-+    if(!mt6580PwrapWait(0U,0))return false;
-+    pwrapRegs[0x9c/4]=(1U<<31)|(((uint32_t)reg>>1)<<16)|(uint32_t)val;
-+    __sync_synchronize();
-+    return mt6580PwrapWait(0U,0);
++    return a1260_pwrap_write(reg, val);
 +}
 +void IOHIDEventService::mt6580GpioSetMode(unsigned pin, uint32_t mode)
 +{
@@ -6516,7 +6505,7 @@ index 961841b..43316d2 100644
      return true;
  }
  bool IOHIDEventService::sendCommand(uint8_t value)
-@@ -115,33 +376,55 @@ bool IOHIDEventService::start(IOService *provider)
+@@ -115,33 +366,55 @@ bool IOHIDEventService::start(IOService *provider)
      lock=IOLockAlloc();queue=new IOS7LabHIDQueue;
      if(!lock || !queue || !queue->initWithCapacity(4096))return false;
      queueMemory=queue->getMemoryDescriptor();
@@ -6588,7 +6577,7 @@ index 961841b..43316d2 100644
      OSDictionary *plugins=OSDictionary::withCapacity(4);
      /* Original iOS7 IOCFPlugIn unconditionally prepends /System/Library/Extensions/. */
      OSString *path=OSString::withCString("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin");
-@@ -152,8 +435,9 @@ bool IOHIDEventService::start(IOService *provider)
+@@ -152,8 +425,9 @@ bool IOHIDEventService::start(IOService *provider)
      plugins->setObject("0516B563-B15B-11DA-96EB-0014519758EF",path);
      plugins->setObject("40A57A4E-26A0-11D8-9295-000A958A2C78",path);
      setProperty("IOCFPlugInTypes",plugins);path->release();plugins->release();
@@ -6600,7 +6589,7 @@ index 961841b..43316d2 100644
      return true;
  }
  void IOHIDEventService::free(void)
-@@ -161,19 +445,338 @@ void IOHIDEventService::free(void)
+@@ -161,19 +435,329 @@ void IOHIDEventService::free(void)
      if(timer)timer->cancelTimeout();
      if(loop&&timer)loop->removeEventSource(timer);
      if(timer)timer->release();if(loop)loop->release();
@@ -6707,8 +6696,7 @@ index 961841b..43316d2 100644
 +    IOLockLock(lock);
 +    if(mt6580HwState==0){
 +        /* Enable CLK_MT6580_TOP_I2C1 (bit 4) and CLK_MT6580_TOP_I2C2 (bit 16) at 0x10000024. */
-+        clkRegs[0x24/4]&=~((1U<<4)|(1U<<16));
-+        __sync_synchronize();
++        a1260_topckgen_ungate((1U<<4)|(1U<<16));
 +        /* Enable MT6350 VGP1 2.8V (0x0530 selector=5, 0x050a bit 15). */
 +        uint16_t con0=0,con1=0;
 +        bool pwOk=mt6580PwrapRead(0x0530,&con1) && mt6580PwrapRead(0x050a,&con0);
@@ -6720,14 +6708,6 @@ index 961841b..43316d2 100644
 +            if(!(con0&0x8000U)){
 +                con0=(uint16_t)(con0|0x8000U);
 +                mt6580PwrapWrite(0x050a,con0);
-+            }
-+            /* Enable MT6350 PMIC single-key Power long-press (~8s) hardware reset */
-+            uint16_t rstMisc=0;
-+            if(mt6580PwrapRead(0x011a,&rstMisc)){
-+                uint16_t newRst=(uint16_t)((rstMisc&~0x0360U)|0x0040U);
-+                mt6580PwrapWrite(0x011a,newRst);
-+                kprintf("A1260 PMIC: TOP_RST_MISC 0x%04x -> 0x%04x (PWRKEY 8s reset ON)\n",
-+                    (unsigned)rstMisc,(unsigned)newRst);
 +            }
 +        }
 +        /* I2C1 (GPIO 59/62) + I2C2 (GPIO 60/63) pinmux */
@@ -6942,7 +6922,7 @@ index 961841b..43316d2 100644
      IOLockLock(lock);
      if(ios7lab_ps2_poll_tick(&pollState))
          IOLog("IOS7LAB PS2 AUX_POLL timeout; no further commands, retain framing\n");
-@@ -263,14 +866,18 @@ IOReturn IOHIDEventService::method(uint32_t selector,IOExternalMethodArguments *
+@@ -263,14 +847,18 @@ IOReturn IOHIDEventService::method(uint32_t selector,IOExternalMethodArguments *
      if((selector==0 || selector==1) && args->scalarInputCount==1 && args->scalarInput &&
         !args->structureInputSize && !args->scalarOutputCount && !args->structureOutputSize){
          if(args->scalarInput[0])return kIOReturnUnsupported;
@@ -6965,7 +6945,7 @@ index 961841b..43316d2 100644
          IOLockUnlock(lock);return available?kIOReturnSuccess:kIOReturnNotFound;
      }
      return kIOReturnUnsupported;
-@@ -318,7 +925,7 @@ IOReturn IOS7LabHIDTouchClient::externalMethod(uint32_t selector,IOExternalMetho
+@@ -318,7 +906,7 @@ IOReturn IOS7LabHIDTouchClient::externalMethod(uint32_t selector,IOExternalMetho
  IOReturn IOHIDEventService::newUserClient(task_t task,void *security,UInt32 type,
      OSDictionary *properties,IOUserClient **handler)
  {
@@ -6974,7 +6954,7 @@ index 961841b..43316d2 100644
      if(type || !handler)return kIOReturnBadArgument;
      *handler=0;
      IOS7LabHIDTouchClient *client=new IOS7LabHIDTouchClient;
-@@ -331,7 +938,8 @@ IOReturn IOHIDEventService::newUserClient(task_t task,void *security,UInt32 type
+@@ -331,7 +919,8 @@ IOReturn IOHIDEventService::newUserClient(task_t task,void *security,UInt32 type
  void ios7lab_register_hid_touch(IOService *platform)
  {
      int enabled=0;
@@ -7129,6 +7109,1791 @@ index 559f705..58dedb3 100644
 +        (state->buttons&1)!=0, previousDown, timestamp, sender, packet);
 +}
  #endif
+diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580Audio.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580Audio.cpp
+new file mode 100644
+index 0000000..1d2a295
+--- /dev/null
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580Audio.cpp
+@@ -0,0 +1,1779 @@
++#if BOARD_CONFIG_ARMPBA8
++/*
++ * MT6580 AFE + MT6350 Internal Analog Codec Audio Driver exposing Apple's
++ * stock iOS 6.1.3 IOAudio2Device / IOAudio2DeviceUserClient HAL interface.
++ *
++ * Hardware register sequences verified against Linux kernel7 (WT6580_WE_N / A1260):
++ *   - MT6580 AFE @ 0x11140000 (GIC SPI 80 = IRQ 112), DL1 16-bit stereo 44.1/48 kHz
++ *   - MT6350 internal SPK (Class-D/AB) + HPL/HPR headphone amp over PMIC_WRAP
++ *   - Audio digital interface pinmux: GPIO26/27/28 mode 1 + IOCFG_L 0x10016018
++ *   - Headphone jack detect: AP GPIO3 (active-high)
++ *
++ * iOS 6.1.3 IOAudio2Device ABI verified against stock N78AP kernelcache
++ * (IOAudio2Family / AppleARMIISAudio) & CoreAudio.framework / VirtualAudio.plugin.
++ */
++
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSBoolean.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSString.h>
++
++#include "MT6580PMIC.h"
++
++extern "C" {
++#include <pexpert/pexpert.h>
++#include <mach/mach_time.h>
++#include <mach/message.h>
++#include <kern/clock.h>
++extern boolean_t PE_mt6580_selected(void);
++extern kern_return_t mach_msg_send_from_kernel_proper(mach_msg_header_t *msg, mach_msg_size_t send_size);
++extern void a1260_mt6580_afe_irq_set(uintptr_t afe_kva, int enable);
++extern volatile uint32_t a1260_afe_irq_cnt;
++extern volatile uint32_t a1260_afe_irq_spur;
++extern void (*a1260_afe_irq_cb)(uint32_t cur_pa, uint64_t now_tick);
++}
++
++/* Physical MMIO bases */
++#define MT6580_GPIO_PA          0x10005000U
++#define MT6580_IOCFG_L_PA       0x10016000U
++#define MT6580_AFE_PA           0x11140000U
++
++#define TOPCKGEN_CG1_AUDIO      (1U << 25)
++
++/* MT6580 AFE registers (base 0x11140000) */
++#define AFE_AUDIO_TOP_CON0      0x0000U
++#define AFE_DAC_CON0            0x0010U
++#define AFE_DAC_CON1            0x0014U
++#define AFE_CONN1               0x0024U
++#define AFE_CONN2               0x0028U
++#define AFE_I2S_CON1            0x0034U
++#define AFE_DL1_BASE            0x0040U
++#define AFE_DL1_CUR             0x0044U
++#define AFE_DL1_END             0x0048U
++#define AFE_ADDA_DL_SRC0        0x0108U
++#define AFE_ADDA_DL_SRC1        0x010cU
++#define AFE_ADDA_UL_DL_CON0     0x0124U
++#define AFE_ADDA_NEWIF_CFG0     0x0138U
++#define AFE_ADDA_PREDIS_CON0    0x0260U
++#define AFE_ADDA_PREDIS_CON1    0x0264U
++#define AFE_IRQ_MCU_CON         0x03a0U
++#define AFE_IRQ_MCU_STATUS      0x03a4U
++#define AFE_IRQ_MCU_CLR         0x03a8U
++#define AFE_IRQ_MCU_CNT1        0x03acU
++#define AFE_FPGA_CFG1           0x04c4U
++
++/* MT6350 PMIC audio codec registers */
++#define PMIC_SPK_CON0           0x0052U
++#define PMIC_SPK_CON1           0x0054U
++#define PMIC_SPK_CON2           0x0056U
++#define PMIC_SPK_CON9           0x0064U
++#define PMIC_SPK_CON12          0x006aU
++#define PMIC_CKPDN1_SET         0x010aU /* WRITE-ONLY */
++#define PMIC_CKPDN1_CLR         0x010cU /* WRITE-ONLY */
++#define PMIC_RST_SET            0x0116U /* WRITE-ONLY */
++#define PMIC_RST_CLR            0x0118U /* WRITE-ONLY */
++#define PMIC_AUDTOP_CON0        0x0700U
++#define PMIC_AUDTOP_CON1        0x0702U
++#define PMIC_AUDTOP_CON4        0x0708U
++#define PMIC_AUDTOP_CON5        0x070aU
++#define PMIC_AUDTOP_CON6        0x070cU
++#define PMIC_AUDTOP_CON7        0x070eU
++#define PMIC_AFE_CON0           0x4000U
++#define PMIC_AFE_CON1           0x4002U
++#define PMIC_AFE_CON3           0x4006U
++#define PMIC_AFE_CON4           0x4008U
++#define PMIC_AFE_CON10          0x4014U
++#define PMIC_AFE_CON11          0x4016U
++#define PMIC_NEWIF_CFG0         0x4024U
++#define PMIC_GPIO_DINV1         0xc060U
++
++/* Ring buffer geometry (16-bit stereo = 4 bytes/frame, 64-byte aligned) */
++static const uint32_t kRingFrames       = 4096U;
++static const uint32_t kBytesPerFrame    = 4U;
++static const uint32_t kRingBytes        = kRingFrames * kBytesPerFrame; /* 16384 B (4 pages) */
++static const uint32_t kPeriodFrames     = 512U;                         /* ~11.6 ms @ 44.1k */
++static const uint32_t kInStreamID       = 100U;
++static const uint32_t kOutStreamID      = 200U;
++
++/* Control IDs matching Device_Codec_Aspen (element 0=master, 1=HP, 4=Speaker) */
++enum {
++    kCtrlID_MasterVolume = 1,
++    kCtrlID_MasterMute   = 2,
++    kCtrlID_HpVolume     = 3,
++    kCtrlID_HpMute       = 4,
++    kCtrlID_HpJack       = 5,
++    kCtrlID_SpkVolume    = 6,
++    kCtrlID_SpkMute      = 7,
++    kCtrlID_DataSource   = 8,
++    kCtrlID_InVolume     = 9,
++    kCtrlID_InMute       = 10,
++    kCtrlID_InHpVolume   = 11,
++    kCtrlID_InHpMute     = 12,
++    kCtrlID_DigitalMute  = 13,
++    kCtrlID_InDataSource = 14,
++    kCtrlID_InHpJack     = 15,
++    kCtrlID_LineOutVol   = 16,
++    kCtrlID_LineOutMute  = 17,
++    kCtrlID_AuxOutVol    = 18,
++    kCtrlID_AuxOutMute   = 19,
++    kCtrlID_SpeakerRdc   = 20,
++};
++
++/* FourCC constants */
++#define FOURCC(a,b,c,d) (((uint32_t)(a)<<24)|((uint32_t)(b)<<16)|((uint32_t)(c)<<8)|(uint32_t)(d))
++static const uint32_t kFourCC_bltn = FOURCC('b','l','t','n');
++static const uint32_t kFourCC_lpcm = FOURCC('l','p','c','m');
++static const uint32_t kFourCC_levl = FOURCC('l','e','v','l');
++static const uint32_t kFourCC_togl = FOURCC('t','o','g','l');
++static const uint32_t kFourCC_slct = FOURCC('s','l','c','t');
++static const uint32_t kFourCC_sldr = FOURCC('s','l','d','r');
++static const uint32_t kFourCC_vlme = FOURCC('v','l','m','e');
++static const uint32_t kFourCC_mute = FOURCC('m','u','t','e');
++static const uint32_t kFourCC_dmut = FOURCC('d','m','u','t');
++static const uint32_t kFourCC_jack = FOURCC('j','a','c','k');
++static const uint32_t kFourCC_dsrc = FOURCC('d','s','r','c');
++static const uint32_t kFourCC_SRdc = FOURCC('S','R','d','c');
++static const uint32_t kFourCC_SRdN = FOURCC('S','R','d','#');
++static const uint32_t kFourCC_outp = FOURCC('o','u','t','p');
++static const uint32_t kFourCC_inpt = FOURCC('i','n','p','t');
++static const uint32_t kFourCC_ispk = FOURCC('i','s','p','k');
++static const uint32_t kFourCC_hdpn = FOURCC('h','d','p','n');
++static const uint32_t kFourCC_imic = FOURCC('i','m','i','c');
++static const uint32_t kFourCC_emic = FOURCC('e','m','i','c');
++static const uint32_t kFourCC_spV0 = FOURCC('s','p','V','0');
++static const uint32_t kFourCC_spI0 = FOURCC('s','p','I','0');
++static const uint32_t kFourCC_spP0 = FOURCC('s','p','P','0');
++static const uint32_t kFourCC_spB0 = FOURCC('s','p','B','0');
++static const uint32_t kFourCC_spF0 = FOURCC('s','p','F','0');
++static const uint32_t kFourCC_spA0 = FOURCC('s','p','A','0');
++static const uint32_t kFourCC_spK0 = FOURCC('s','p','K','0');
++static const uint32_t kFourCC_spV1 = FOURCC('s','p','V','1');
++static const uint32_t kFourCC_spI1 = FOURCC('s','p','I','1');
++static const uint32_t kFourCC_spP1 = FOURCC('s','p','P','1');
++static const uint32_t kFourCC_spB1 = FOURCC('s','p','B','1');
++static const uint32_t kFourCC_spF1 = FOURCC('s','p','F','1');
++static const uint32_t kFourCC_spA1 = FOURCC('s','p','A','1');
++static const uint32_t kFourCC_spK1 = FOURCC('s','p','K','1');
++static const uint32_t kFourCC_goin = FOURCC('g','o','i','n');
++static const uint32_t kFourCC_halt = FOURCC('h','a','l','t');
++static const uint32_t kFourCC_conf = FOURCC('c','o','n','f');
++static const uint32_t kFourCC_cval = FOURCC('c','v','a','l');
++
++/* Exact 40-byte shared IOAudio2DeviceStatus struct read by CoreAudio.framework */
++struct IOAudio2DeviceStatus {
++    volatile uint64_t mSampleTime;
++    volatile uint64_t mHostTime;
++    volatile uint64_t mSeed;
++    volatile uint64_t mInputSampleTime;
++    volatile uint64_t mOutputSampleTime;
++};
++
++/* Exact 32-byte notification entry + 64-byte Mach message */
++struct IOAudio2Notification {
++    uint32_t mClassID;
++    uint32_t mType;
++    uint32_t mVal1;
++    uint32_t mVal2;
++    uint32_t mVal3;
++    uint32_t mVal4;
++    uint32_t mVal5;
++    uint32_t mVal6;
++};
++
++struct IOAudio2NotificationMessage {
++    mach_msg_header_t mHeader;
++    uint32_t mRefCon;
++    uint32_t mCount;
++    IOAudio2Notification mNotifications[1];
++};
++
++/* Exact 40-byte setStreamFormat struct */
++struct IOAudio2StreamFormatWire {
++    uint64_t sampleRateQ32;
++    uint32_t formatID;
++    uint32_t formatFlags;
++    uint32_t bytesPerPacket;
++    uint32_t framesPerPacket;
++    uint32_t bytesPerFrame;
++    uint32_t channelsPerFrame;
++    uint32_t bitsPerChannel;
++    uint32_t reserved;
++};
++
++static inline void audio_mdelay(unsigned ms)
++{
++    /* XNU ARM mach_absolute_time() timebase is 1 GHz (1 tick = 1 ns -> 1,000,000 ticks/ms) */
++    uint64_t ticks = (uint64_t)ms * 1000000ULL;
++    uint64_t t0 = mach_absolute_time();
++    while ((mach_absolute_time() - t0) < ticks)
++        __asm__ volatile("" ::: "memory");
++}
++
++static void rate_to_mt6580_codes(uint32_t rateHz, uint32_t *fsOut, uint32_t *srcOut)
++{
++    switch (rateHz) {
++    case 8000:  *fsOut = 0;  *srcOut = 0; break;
++    case 11025: *fsOut = 1;  *srcOut = 1; break;
++    case 12000: *fsOut = 2;  *srcOut = 2; break;
++    case 16000: *fsOut = 4;  *srcOut = 3; break;
++    case 22050: *fsOut = 5;  *srcOut = 4; break;
++    case 24000: *fsOut = 6;  *srcOut = 5; break;
++    case 32000: *fsOut = 8;  *srcOut = 6; break;
++    case 48000: *fsOut = 10; *srcOut = 8; break;
++    case 44100:
++    default:    *fsOut = 9;  *srcOut = 7; break;
++    }
++}
++
++class IOAudio2DeviceUserClient;
++
++class IOAudio2Device : public IOService
++{
++    OSDeclareDefaultStructors(IOAudio2Device)
++
++    friend class IOAudio2DeviceUserClient;
++
++    IOLock *lock;
++    bool isSpeakerDevice;
++    const char *uidStr;
++
++    IOMemoryDescriptor *gpioMd, *iocfgMd, *afeMd;
++    IOMemoryMap *gpioMap, *iocfgMap, *afeMap;
++    volatile uint32_t *gpioRegs;
++    volatile uint32_t *iocfgRegs;
++    volatile uint32_t *afeRegs;
++
++    IOBufferMemoryDescriptor *statusDesc;
++    IOAudio2DeviceStatus *statusBuf;
++
++    IOMemoryDescriptor *dmaDesc;
++    IOMemoryMap *dmaMap;
++    uint8_t *dmaBuf;
++    uint32_t dmaPa;
++
++    IOMemoryDescriptor *inDmaDesc;
++    IOMemoryMap *inDmaMap;
++    uint8_t *inDmaBuf;
++    uint32_t inDmaPa;
++
++    IOWorkLoop *workLoop;
++    IOTimerEventSource *jackTimer;
++
++    /* Audio state */
++    uint32_t sampleRateHz;
++    bool ioRunning;
++    bool streamActive;
++    bool codecDacOn;
++    bool spkAmpOn;
++    bool hpAmpOn;
++    bool muted;
++    bool dmutMuted;
++    bool spkMuted;
++    bool hpMuted;
++    bool inMuted;
++    bool jackInserted;
++    uint32_t activeDataSource; /* kFourCC_ispk or kFourCC_hdpn */
++    uint32_t inDataSource;     /* kFourCC_imic or kFourCC_emic (Codec) */
++    uint32_t inSubPorts[16];   /* multi-selector values (Speaker ssrc/inpt/0) */
++    uint32_t inSubPortCount;
++    uint32_t volumeStep;       /* 0..11 (master/spk) */
++    uint32_t hpVolumeStep;     /* 0..11 */
++    uint32_t inVolumeStep;     /* 0..11 */
++    uint32_t exclusiveOwner;   /* PID or 0xffffffff when unowned */
++    IOAudio2DeviceUserClient *ioOwnerClient; /* client that called startIO / holds notify */
++    uint64_t seedCounter;
++
++    /* ISR-updated hardware DMA tracking */
++    volatile uint32_t lastCurFrame;
++    volatile uint64_t totalPlayedFrames;
++    volatile uint64_t lastZeroSampleTime;
++
++    /* Notification clients (up to 8) */
++    struct NotifySlot {
++        IOAudio2DeviceUserClient *client;
++        mach_port_t port;
++        uint32_t refCon;
++    };
++    NotifySlot notifySlots[8];
++
++    /* Low-level AFE + MT6350 codec helpers */
++    inline uint32_t afeRead(uint32_t off) const { return afeRegs[off / 4]; }
++    inline void afeWrite(uint32_t off, uint32_t v) { afeRegs[off / 4] = v; __sync_synchronize(); }
++    inline void afeUpdate(uint32_t off, uint32_t mask, uint32_t val) {
++        uint32_t v = afeRegs[off / 4];
++        afeRegs[off / 4] = (v & ~mask) | (val & mask);
++        __sync_synchronize();
++    }
++
++    void pmicLatch(unsigned bit);
++    void initAudioHardwareOnce(void);
++    void codecDacEnableLocked(void);
++    void codecDacDisableLocked(void);
++    void codecSpeakerOnLocked(void);
++    void codecSpeakerOffLocked(void);
++    void codecHeadphoneOnLocked(void);
++    void codecHeadphoneOffLocked(void);
++    void applyGainLocked(void);
++    void switchOutputRouteLocked(uint32_t targetSource);
++
++    void afeStartLocked(void);
++    void afeStopLocked(void);
++
++    void publishProperties(void);
++    OSDictionary *makeFormatDict(uint32_t rateHz, bool isAvailable);
++    OSArray *makeControlsArray(void);
++
++    void postNotificationLocked(uint32_t classID, uint32_t type, uint32_t v1 = 0, uint32_t v2 = 0);
++    void registerNotifyClient(IOAudio2DeviceUserClient *c, mach_port_t port, uint32_t refCon);
++    void unregisterNotifyClient(IOAudio2DeviceUserClient *c);
++
++    void handleAfeIrq(uint32_t curPa, uint64_t nowTick);
++    static void afeIrqTrampoline(uint32_t curPa, uint64_t nowTick);
++
++    void pollJack(void);
++    static void onJackTimer(OSObject *owner, IOTimerEventSource *sender);
++
++public:
++    virtual bool initWithRole(bool speaker);
++    virtual bool init(OSDictionary *dict = 0);
++    virtual bool start(IOService *provider);
++    virtual void free(void);
++    virtual IOReturn newUserClient(task_t task, void *security, UInt32 type,
++                                   OSDictionary *properties, IOUserClient **handler);
++    virtual IOReturn setProperties(OSObject *properties);
++
++    IOReturn doStartIO(void);
++    IOReturn doStopIO(void);
++    IOReturn doSetControlValue(uint32_t controlID, uint32_t newVal, uint32_t *actualOut);
++    IOReturn doSetMultiSelectorValue(uint32_t controlID, const uint32_t *vals, uint32_t count,
++                                     uint32_t *outVals, uint32_t *outCount);
++    IOReturn doSetSampleRate(uint64_t rateQ32);
++    IOReturn doSetStreamFormat(uint32_t streamID, const IOAudio2StreamFormatWire *fmt);
++    IOReturn doSetStreamActive(uint32_t streamID, bool active);
++    IOReturn doTestBeep(uint32_t freqHz, uint32_t durationMs);
++};
++
++class IOAudio2DeviceUserClient : public IOUserClient
++{
++    OSDeclareDefaultStructors(IOAudio2DeviceUserClient)
++
++    IOAudio2Device *owner;
++
++public:
++    virtual bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties);
++    virtual bool start(IOService *provider);
++    virtual IOReturn clientClose(void);
++    virtual void free(void);
++    virtual IOService *getService(void) { return owner; }
++    virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon);
++    virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory);
++    virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++                                    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference);
++};
++
++OSDefineMetaClassAndStructors(IOAudio2Device, IOService)
++OSDefineMetaClassAndStructors(IOAudio2DeviceUserClient, IOUserClient)
++
++static IOAudio2Device *g_mt6580_codec = 0;
++static IOAudio2Device *g_mt6580_speaker = 0;
++static IOAudio2Device *g_active_afe_dev = 0;
++static IOLock *g_afe_hw_lock = 0;
++static bool g_audio_hw_inited = false;
++
++static volatile uint32_t *audio_map_mmio(uint32_t pa, uint32_t size,
++                                         IOMemoryDescriptor **mdOut, IOMemoryMap **mapOut)
++{
++    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(pa, size, kIODirectionInOut);
++    if (!md) return 0;
++    IOMemoryMap *mp = md->map(kIOMapInhibitCache);
++    if (!mp || !mp->getAddress()) {
++        if (mp) mp->release();
++        md->release();
++        return 0;
++    }
++    *mdOut = md;
++    *mapOut = mp;
++    return (volatile uint32_t *)mp->getAddress();
++}
++
++bool IOAudio2Device::initWithRole(bool speaker)
++{
++    if (!init(0))
++        return false;
++    isSpeakerDevice = speaker;
++    uidStr = speaker ? "Speaker" : "Codec";
++    activeDataSource = speaker ? kFourCC_ispk : (jackInserted ? kFourCC_hdpn : kFourCC_ispk);
++    return true;
++}
++
++bool IOAudio2Device::init(OSDictionary *dict)
++{
++    if (!IOService::init(dict))
++        return false;
++    lock = 0;
++    isSpeakerDevice = false;
++    uidStr = "Codec";
++    gpioMd = iocfgMd = afeMd = 0;
++    gpioMap = iocfgMap = afeMap = 0;
++    gpioRegs = iocfgRegs = afeRegs = 0;
++    statusDesc = 0;
++    statusBuf = 0;
++    dmaDesc = 0;
++    dmaMap = 0;
++    dmaBuf = 0;
++    dmaPa = 0;
++    inDmaDesc = 0;
++    inDmaMap = 0;
++    inDmaBuf = 0;
++    inDmaPa = 0;
++    workLoop = 0;
++    jackTimer = 0;
++    sampleRateHz = 44100U;
++    ioRunning = false;
++    streamActive = true;
++    codecDacOn = false;
++    spkAmpOn = false;
++    hpAmpOn = false;
++    muted = false;
++    dmutMuted = false;
++    spkMuted = false;
++    hpMuted = true;
++    inMuted = false;
++    jackInserted = false;
++    activeDataSource = kFourCC_ispk;
++    inDataSource = kFourCC_imic;
++    inSubPorts[0] = kFourCC_spV0;
++    inSubPorts[1] = kFourCC_spI0;
++    inSubPortCount = 2U;
++    volumeStep = 8U;   /* default comfortable speaker gain */
++    hpVolumeStep = 7U;
++    inVolumeStep = 6U;
++    exclusiveOwner = 0xffffffffU;
++    ioOwnerClient = 0;
++    seedCounter = 1ULL;
++    lastCurFrame = 0;
++    totalPlayedFrames = 0;
++    lastZeroSampleTime = 0;
++    bzero(notifySlots, sizeof(notifySlots));
++    return true;
++}
++
++void IOAudio2Device::free(void)
++{
++    if (ioRunning)
++        doStopIO();
++    if (g_active_afe_dev == this) {
++        a1260_afe_irq_cb = 0;
++        g_active_afe_dev = 0;
++    }
++    if (g_mt6580_codec == this) g_mt6580_codec = 0;
++    if (g_mt6580_speaker == this) g_mt6580_speaker = 0;
++    if (jackTimer) {
++        jackTimer->cancelTimeout();
++        if (workLoop) workLoop->removeEventSource(jackTimer);
++        jackTimer->release();
++    }
++    if (workLoop) workLoop->release();
++    if (inDmaMap) inDmaMap->release();
++    if (inDmaDesc) inDmaDesc->release();
++    if (dmaMap) dmaMap->release();
++    if (dmaDesc) dmaDesc->release();
++    if (statusDesc) { statusDesc->complete(); statusDesc->release(); }
++    if (afeMap) afeMap->release();
++    if (afeMd) afeMd->release();
++    if (iocfgMap) iocfgMap->release();
++    if (iocfgMd) iocfgMd->release();
++    if (gpioMap) gpioMap->release();
++    if (gpioMd) gpioMd->release();
++    if (lock) IOLockFree(lock);
++    IOService::free();
++}
++
++void IOAudio2Device::pmicLatch(unsigned bit)
++{
++    uint16_t v = 0;
++    if (!a1260_pwrap_read(PMIC_AFE_CON11, &v))
++        return;
++    uint16_t mask = (uint16_t)(1U << (bit + 8U));
++    uint16_t val = (v & (1U << bit)) ? 0U : mask;
++    a1260_pwrap_update(PMIC_AFE_CON11, mask, val);
++}
++
++void IOAudio2Device::initAudioHardwareOnce(void)
++{
++    if (g_audio_hw_inited) {
++        if (gpioRegs)
++            jackInserted = ((gpioRegs[0x48 / 4] & (1U << 3)) != 0);
++        IOLog("A1260 AUDIO: %s secondary device ready (dmaPa=0x%08x)\n", uidStr, (unsigned)dmaPa);
++        return;
++    }
++    g_audio_hw_inited = true;
++    /* 1. Audio digital pinmux: GPIO26/27/28 mode 1 (AUD_CLK/DAT_MOSI/DAT_MISO) */
++    if (gpioRegs) {
++        /* mode reg 0x54 + (26/8)*0x10 = 0x84: GPIO26=[11:8], GPIO27=[15:12], GPIO28=[19:16] */
++        uint32_t v = gpioRegs[0x84 / 4];
++        v = (v & ~0x000fff00U) | 0x00011100U;
++        gpioRegs[0x84 / 4] = v;
++        /* GPIO3 input mode for headphone jack detect */
++        gpioRegs[0x00 / 4] &= ~(1U << 3);
++        __sync_synchronize();
++        jackInserted = ((gpioRegs[0x48 / 4] & (1U << 3)) != 0);
++        activeDataSource = jackInserted ? kFourCC_hdpn : kFourCC_ispk;
++    }
++    /* IOCFG_L 0x10016018: set IES BIT(5)|BIT(6)|BIT(7) for GPIO26/27/28 */
++    if (iocfgRegs) {
++        iocfgRegs[0x18 / 4] |= ((1U << 5) | (1U << 6) | (1U << 7));
++        __sync_synchronize();
++    }
++
++    /* 2. MT6350 one-time codec probe init + AFE baseline power-on (keep RF clk active) */
++    a1260_rf_clk_buf_get();
++    a1260_pwrap_write(PMIC_RST_SET, (uint16_t)(1U << 2));
++    a1260_pwrap_write(PMIC_RST_CLR, (uint16_t)(1U << 2));
++    a1260_pwrap_update(PMIC_AUDTOP_CON0, 0x000fU, 0x0002U);
++    a1260_pwrap_update(PMIC_AUDTOP_CON1, 0x00f0U, 0x0020U);
++    a1260_pwrap_write(PMIC_AUDTOP_CON5, 0x1114U);
++    a1260_pwrap_write(PMIC_AUDTOP_CON6, 0x37a2U);
++    a1260_pwrap_write(PMIC_AUDTOP_CON6, 0x37e2U);
++    a1260_pwrap_update(PMIC_GPIO_DINV1, (uint16_t)(1U << 7), (uint16_t)(1U << 7));
++
++    /* 3. AFE baseline power-on & IRQ clear */
++    a1260_topckgen_ungate(TOPCKGEN_CG1_AUDIO);
++    if (afeRegs) {
++        afeUpdate(AFE_AUDIO_TOP_CON0, 0x03000004U, 0U);
++        afeUpdate(AFE_AUDIO_TOP_CON0, 0x60004000U, 0x60004000U);
++        afeUpdate(AFE_ADDA_NEWIF_CFG0, (1U << 27), (1U << 27));
++        afeUpdate(AFE_IRQ_MCU_CON, 0x3U, 0U);
++        afeWrite(AFE_IRQ_MCU_CLR, 0x3U);
++    }
++    a1260_rf_clk_buf_put();
++
++    kprintf("A1260 AUDIO: MT6580 AFE + MT6350 codec initialized (dmaPa=0x%08x jack=%u route=%s)\n",
++            (unsigned)dmaPa, (unsigned)jackInserted, jackInserted ? "hdpn" : "ispk");
++    IOLog("A1260 AUDIO: MT6580 AFE + MT6350 codec initialized (dmaPa=0x%08x jack=%u route=%s)\n",
++          (unsigned)dmaPa, (unsigned)jackInserted, jackInserted ? "hdpn" : "ispk");
++}
++
++void IOAudio2Device::codecDacEnableLocked(void)
++{
++    if (codecDacOn) return;
++    uint32_t fs = 9, srcIdx = 7;
++    rate_to_mt6580_codes(sampleRateHz, &fs, &srcIdx);
++
++    a1260_rf_clk_buf_get();
++    a1260_pwrap_write(PMIC_CKPDN1_CLR, (uint16_t)(1U << 8));
++    a1260_pwrap_write(PMIC_NEWIF_CFG0, (uint16_t)((srcIdx << 12) | 0x0330U));
++    a1260_pwrap_update(PMIC_AFE_CON1, 0x000fU, (uint16_t)fs);
++    pmicLatch(0);
++    a1260_pwrap_update(PMIC_GPIO_DINV1, (uint16_t)(1U << 7), (uint16_t)(1U << 7));
++    a1260_pwrap_update(PMIC_AFE_CON0, (uint16_t)(1U << 0), (uint16_t)(1U << 0));
++    codecDacOn = true;
++}
++
++void IOAudio2Device::codecDacDisableLocked(void)
++{
++    if (!codecDacOn) return;
++    a1260_pwrap_update(PMIC_AFE_CON0, (uint16_t)(1U << 0), 0U);
++    pmicLatch(0);
++    a1260_pwrap_write(PMIC_CKPDN1_SET, (uint16_t)(1U << 8));
++    a1260_rf_clk_buf_put();
++    codecDacOn = false;
++}
++
++void IOAudio2Device::codecSpeakerOnLocked(void)
++{
++    if (spkAmpOn) return;
++    if (hpAmpOn) codecHeadphoneOffLocked();
++
++    a1260_pwrap_write(PMIC_AUDTOP_CON7, 0x2400U);
++    a1260_pwrap_write(PMIC_AUDTOP_CON6, 0xb7f6U);
++    a1260_pwrap_update(PMIC_AUDTOP_CON0, 0xf000U, 0x7000U);
++    a1260_pwrap_write(PMIC_AUDTOP_CON4, 0x0014U);
++    audio_mdelay(10);
++    a1260_pwrap_write(PMIC_AUDTOP_CON7, 0x3550U);
++    a1260_pwrap_write(PMIC_CKPDN1_CLR, 0x000eU);
++    a1260_pwrap_write(PMIC_SPK_CON2, 0x0214U);
++    a1260_pwrap_write(PMIC_SPK_CON9, 0x2418U);
++    a1260_pwrap_write(PMIC_SPK_CON0, 0x3008U);
++    a1260_pwrap_write(PMIC_SPK_CON0, 0x3009U);
++    for (unsigned i = 0; i < 10; ++i) {
++        uint16_t st = 0;
++        if (a1260_pwrap_read(PMIC_SPK_CON1, &st) && (st & 0x8000U))
++            break;
++        audio_mdelay(5);
++    }
++    a1260_pwrap_update(PMIC_SPK_CON9, 0x0018U, 0x0000U);
++    a1260_pwrap_write(PMIC_SPK_CON0, 0x3001U);
++    a1260_pwrap_write(PMIC_SPK_CON12, 0x0a00U);
++    for (uint16_t v = 0x3560U; v <= 0x35b0U; v += 0x10U) {
++        a1260_pwrap_write(PMIC_AUDTOP_CON7, v);
++        audio_mdelay(1);
++    }
++    spkAmpOn = true;
++    applyGainLocked();
++}
++
++void IOAudio2Device::codecSpeakerOffLocked(void)
++{
++    if (!spkAmpOn) return;
++    a1260_pwrap_write(PMIC_SPK_CON0, 0x0004U);
++    a1260_pwrap_write(PMIC_SPK_CON12, 0x0000U);
++    a1260_pwrap_write(PMIC_CKPDN1_SET, 0x000eU);
++    a1260_pwrap_write(PMIC_AUDTOP_CON7, 0x2500U);
++    a1260_pwrap_write(PMIC_AUDTOP_CON7, 0x2400U);
++    a1260_pwrap_write(PMIC_AUDTOP_CON4, 0x0000U);
++    a1260_pwrap_write(PMIC_AUDTOP_CON6, 0x37e2U);
++    a1260_pwrap_update(PMIC_AUDTOP_CON0, (uint16_t)(1U << 12), 0U);
++    spkAmpOn = false;
++}
++
++void IOAudio2Device::codecHeadphoneOnLocked(void)
++{
++    if (hpAmpOn) return;
++    if (spkAmpOn) codecSpeakerOffLocked();
++
++    a1260_pwrap_write(PMIC_AFE_CON3, 0U);
++    a1260_pwrap_write(PMIC_AFE_CON4, 0U);
++    a1260_pwrap_update(PMIC_AFE_CON10, (uint16_t)(1U << 0), (uint16_t)(1U << 0));
++    pmicLatch(1);
++    a1260_pwrap_write(PMIC_AUDTOP_CON6, 0xf7f2U);
++    a1260_pwrap_update(PMIC_AUDTOP_CON0, 0xf000U, 0x7000U);
++    a1260_pwrap_write(PMIC_AUDTOP_CON5, 0x0014U);
++    a1260_pwrap_write(PMIC_AUDTOP_CON4, 0x007cU);
++    audio_mdelay(10);
++    a1260_pwrap_write(PMIC_AUDTOP_CON6, 0xf5baU);
++    a1260_pwrap_write(PMIC_AUDTOP_CON5, 0x2214U);
++    hpAmpOn = true;
++    applyGainLocked();
++}
++
++void IOAudio2Device::codecHeadphoneOffLocked(void)
++{
++    if (!hpAmpOn) return;
++    a1260_pwrap_write(PMIC_AUDTOP_CON5, 0x0014U);
++    a1260_pwrap_write(PMIC_AUDTOP_CON6, 0xf7f2U);
++    a1260_pwrap_write(PMIC_AUDTOP_CON4, 0x0000U);
++    a1260_pwrap_write(PMIC_AUDTOP_CON6, 0x37e2U);
++    a1260_pwrap_update(PMIC_AUDTOP_CON0, (uint16_t)(1U << 12), 0U);
++    hpAmpOn = false;
++}
++
++void IOAudio2Device::applyGainLocked(void)
++{
++    if (spkAmpOn) {
++        uint16_t spkGain = (muted || dmutMuted || spkMuted || volumeStep == 0)
++            ? 0U : (uint16_t)(volumeStep > 11U ? 11U : volumeStep);
++        a1260_pwrap_update(PMIC_SPK_CON9, 0x0f00U, (uint16_t)(spkGain << 8));
++    }
++    if (hpAmpOn) {
++        if (muted || dmutMuted || hpMuted || hpVolumeStep == 0) {
++            a1260_pwrap_write(PMIC_AUDTOP_CON5, 0x0014U);
++        } else {
++            uint16_t hpGain = (uint16_t)((hpVolumeStep * 7U) / 11U);
++            if (hpGain > 7U) hpGain = 7U;
++            a1260_pwrap_update(PMIC_AUDTOP_CON5, 0x7700U, (uint16_t)((hpGain << 12) | (hpGain << 8)));
++        }
++    }
++}
++
++void IOAudio2Device::switchOutputRouteLocked(uint32_t targetSource)
++{
++    activeDataSource = (targetSource == kFourCC_hdpn) ? kFourCC_hdpn : kFourCC_ispk;
++    if (!ioRunning) return;
++    if (activeDataSource == kFourCC_hdpn)
++        codecHeadphoneOnLocked();
++    else
++        codecSpeakerOnLocked();
++}
++
++void IOAudio2Device::afeStartLocked(void)
++{
++    if (!afeRegs || !dmaPa) return;
++
++    uint32_t fs = 9, srcIdx = 7;
++    rate_to_mt6580_codes(sampleRateHz, &fs, &srcIdx);
++
++    a1260_topckgen_ungate(TOPCKGEN_CG1_AUDIO);
++    afeUpdate(AFE_AUDIO_TOP_CON0, 0x03000004U, 0U);
++    afeUpdate(AFE_AUDIO_TOP_CON0, 0x60004000U, 0x60004000U);
++    afeUpdate(AFE_ADDA_NEWIF_CFG0, (1U << 27), (1U << 27));
++    afeUpdate(AFE_IRQ_MCU_CON, 0x3U, 0U);
++    afeWrite(AFE_IRQ_MCU_CLR, 0x3U);
++
++    /* Configure DL1 stereo 16-bit */
++    afeUpdate(AFE_AUDIO_TOP_CON0, (1U << 25), 0U);
++    afeWrite(AFE_ADDA_PREDIS_CON0, 0U);
++    afeWrite(AFE_ADDA_PREDIS_CON1, 0U);
++    uint32_t dlSrc0 = (srcIdx << 28) | (3U << 24) | (3U << 11) | (1U << 1);
++    if (sampleRateHz == 8000U || sampleRateHz == 16000U)
++        dlSrc0 |= (1U << 5);
++    afeWrite(AFE_ADDA_DL_SRC0, dlSrc0);
++    afeWrite(AFE_ADDA_DL_SRC1, 0xf74f0000U);
++    afeWrite(AFE_I2S_CON1, (fs << 8) | (1U << 3));
++    afeUpdate(AFE_DAC_CON1, 0x00200f0fU, fs | (fs << 8));
++    afeWrite(AFE_DL1_BASE, dmaPa);
++    afeWrite(AFE_DL1_END, dmaPa + kRingBytes - 1U);
++    afeUpdate(AFE_IRQ_MCU_CON, 0x00f0U, (fs << 4));
++    afeWrite(AFE_IRQ_MCU_CNT1, kPeriodFrames);
++
++    /* Enable PMIC codec DAC + active output amp */
++    codecDacEnableLocked();
++    if (!isSpeakerDevice && (activeDataSource == kFourCC_hdpn || jackInserted))
++        codecHeadphoneOnLocked();
++    else
++        codecSpeakerOnLocked();
++
++    /* Reset DMA tracking and publish initial Zero-TimeStamp right before DMA start */
++    lastCurFrame = 0;
++    totalPlayedFrames = 0;
++    lastZeroSampleTime = 0;
++    if (statusBuf) {
++        statusBuf->mSeed = ++seedCounter;
++        statusBuf->mSampleTime = 0;
++        statusBuf->mHostTime = mach_absolute_time();
++        statusBuf->mInputSampleTime = 0;
++        statusBuf->mOutputSampleTime = 0;
++        __sync_synchronize();
++    }
++
++    /* Start AFE + DL1 DMA + IRQ1 */
++    g_active_afe_dev = this;
++    a1260_afe_irq_cb = &IOAudio2Device::afeIrqTrampoline;
++    a1260_mt6580_afe_irq_set((uintptr_t)afeRegs, 1);
++
++    afeUpdate(AFE_DAC_CON0, (1U << 0), (1U << 0));
++    afeUpdate(AFE_ADDA_UL_DL_CON0, (1U << 0), (1U << 0));
++    afeUpdate(AFE_AUDIO_TOP_CON0, (1U << 25), 0U);
++    afeUpdate(AFE_CONN1, (1U << 21), (1U << 21));
++    afeUpdate(AFE_CONN2, (1U << 6), (1U << 6));
++    afeUpdate(AFE_ADDA_DL_SRC0, (1U << 0), (1U << 0));
++    afeUpdate(AFE_I2S_CON1, (1U << 0), (1U << 0));
++    afeUpdate(AFE_FPGA_CFG1, (1U << 4), 0U);
++    afeWrite(AFE_IRQ_MCU_CLR, (1U << 0));
++    afeUpdate(AFE_IRQ_MCU_CON, (1U << 0), (1U << 0));
++    afeUpdate(AFE_DAC_CON0, (1U << 1), (1U << 1));
++}
++
++void IOAudio2Device::afeStopLocked(void)
++{
++    if (g_active_afe_dev != this)
++        return;
++    a1260_mt6580_afe_irq_set(0, 0);
++    a1260_afe_irq_cb = 0;
++    g_active_afe_dev = 0;
++
++    if (afeRegs) {
++        afeUpdate(AFE_IRQ_MCU_CON, (1U << 0), 0U);
++        afeUpdate(AFE_DAC_CON0, (1U << 1), 0U);
++        afeWrite(AFE_IRQ_MCU_CLR, (1U << 0));
++        afeUpdate(AFE_CONN1, (1U << 21), 0U);
++        afeUpdate(AFE_CONN2, (1U << 6), 0U);
++        afeUpdate(AFE_ADDA_DL_SRC0, (1U << 0), 0U);
++        afeUpdate(AFE_I2S_CON1, (1U << 0), 0U);
++        afeUpdate(AFE_FPGA_CFG1, (1U << 4), (1U << 4));
++        afeUpdate(AFE_AUDIO_TOP_CON0, (1U << 25), (1U << 25));
++        afeUpdate(AFE_ADDA_UL_DL_CON0, (1U << 0), 0U);
++        afeUpdate(AFE_DAC_CON0, (1U << 0), 0U);
++    }
++
++    codecSpeakerOffLocked();
++    codecHeadphoneOffLocked();
++    codecDacDisableLocked();
++
++    if (dmaBuf)
++        bzero(dmaBuf, kRingBytes);
++}
++
++void IOAudio2Device::afeIrqTrampoline(uint32_t curPa, uint64_t nowTick)
++{
++    IOAudio2Device *dev = g_active_afe_dev;
++    if (dev)
++        dev->handleAfeIrq(curPa, nowTick);
++}
++
++void IOAudio2Device::handleAfeIrq(uint32_t curPa, uint64_t nowTick)
++{
++    if (!ioRunning || !dmaPa || !statusBuf)
++        return;
++
++    uint32_t curFrame = 0;
++    if (curPa >= dmaPa && curPa < (dmaPa + kRingBytes))
++        curFrame = (curPa - dmaPa) / kBytesPerFrame;
++
++    uint32_t prev = lastCurFrame;
++    uint32_t delta = (curFrame >= prev) ? (curFrame - prev) : (kRingFrames - prev + curFrame);
++    if (delta == 0)
++        return;
++
++    /* Zero out played-out region [prev .. curFrame) behind DMA read head so underruns stay silent */
++    if (dmaBuf) {
++        if (curFrame > prev) {
++            bzero(dmaBuf + prev * kBytesPerFrame, (curFrame - prev) * kBytesPerFrame);
++        } else {
++            bzero(dmaBuf + prev * kBytesPerFrame, (kRingFrames - prev) * kBytesPerFrame);
++            if (curFrame > 0)
++                bzero(dmaBuf, curFrame * kBytesPerFrame);
++        }
++    }
++
++    totalPlayedFrames += delta;
++    lastCurFrame = curFrame;
++
++    /* On ring wrap (crossed frame 0), update CoreAudio Zero-TimeStamp back-calculated to exact wrap time */
++    uint64_t ztSample = (totalPlayedFrames / kRingFrames) * kRingFrames;
++    if (ztSample > lastZeroSampleTime) {
++        lastZeroSampleTime = ztSample;
++        uint64_t offsetTicks = ((uint64_t)curFrame * 1000000000ULL) / (uint64_t)(sampleRateHz ? sampleRateHz : 44100U);
++        uint64_t ztHost = (nowTick > offsetTicks) ? (nowTick - offsetTicks) : nowTick;
++        statusBuf->mSampleTime = ztSample;
++        statusBuf->mHostTime = ztHost;
++        __sync_synchronize();
++    }
++}
++
++void IOAudio2Device::postNotificationLocked(uint32_t classID, uint32_t type, uint32_t v1, uint32_t v2)
++{
++    for (unsigned i = 0; i < 8; ++i) {
++        if (notifySlots[i].port == MACH_PORT_NULL)
++            continue;
++        IOAudio2NotificationMessage msg;
++        bzero(&msg, sizeof(msg));
++        msg.mHeader.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
++        msg.mHeader.msgh_size = sizeof(msg);
++        msg.mHeader.msgh_remote_port = notifySlots[i].port;
++        msg.mHeader.msgh_local_port = MACH_PORT_NULL;
++        msg.mHeader.msgh_id = 0;
++        msg.mRefCon = notifySlots[i].refCon;
++        msg.mCount = 1U;
++        msg.mNotifications[0].mClassID = classID;
++        msg.mNotifications[0].mType = type;
++        msg.mNotifications[0].mVal1 = v1;
++        msg.mNotifications[0].mVal2 = v2;
++        (void)mach_msg_send_from_kernel_proper(&msg.mHeader, sizeof(msg));
++    }
++}
++
++void IOAudio2Device::registerNotifyClient(IOAudio2DeviceUserClient *c, mach_port_t port, uint32_t refCon)
++{
++    IOLockLock(lock);
++    for (unsigned i = 0; i < 8; ++i) {
++        if (notifySlots[i].client == c || notifySlots[i].client == 0) {
++            notifySlots[i].client = c;
++            notifySlots[i].port = port;
++            notifySlots[i].refCon = refCon;
++            break;
++        }
++    }
++    IOLockUnlock(lock);
++}
++
++void IOAudio2Device::unregisterNotifyClient(IOAudio2DeviceUserClient *c)
++{
++    IOLockLock(lock);
++    for (unsigned i = 0; i < 8; ++i) {
++        if (notifySlots[i].client == c) {
++            notifySlots[i].client = 0;
++            notifySlots[i].port = MACH_PORT_NULL;
++            notifySlots[i].refCon = 0;
++        }
++    }
++    IOLockUnlock(lock);
++}
++
++OSDictionary *IOAudio2Device::makeFormatDict(uint32_t rateHz, bool isAvailable)
++{
++    OSDictionary *d = OSDictionary::withCapacity(10);
++    if (!d) return 0;
++    uint64_t rateQ32 = ((uint64_t)rateHz) << 32;
++    OSNumber *n;
++    if (isAvailable) {
++        if ((n = OSNumber::withNumber(rateQ32, 64))) { d->setObject("min sample rate", n); n->release(); }
++        if ((n = OSNumber::withNumber(rateQ32, 64))) { d->setObject("max sample rate", n); n->release(); }
++    } else {
++        if ((n = OSNumber::withNumber(rateQ32, 64))) { d->setObject("sample rate", n); n->release(); }
++    }
++    if ((n = OSNumber::withNumber(kFourCC_lpcm, 32))) { d->setObject("format ID", n); n->release(); }
++    if ((n = OSNumber::withNumber(0x0000000cU, 32))) { d->setObject("format flags", n); n->release(); }
++    if ((n = OSNumber::withNumber(4U, 32))) { d->setObject("bytes per packet", n); n->release(); }
++    if ((n = OSNumber::withNumber(1U, 32))) { d->setObject("frames per packet", n); n->release(); }
++    if ((n = OSNumber::withNumber(4U, 32))) { d->setObject("bytes per frame", n); n->release(); }
++    if ((n = OSNumber::withNumber(2U, 32))) { d->setObject("channels per frame", n); n->release(); }
++    if ((n = OSNumber::withNumber(16U, 32))) { d->setObject("bits per channel", n); n->release(); }
++    return d;
++}
++
++static OSDictionary *makeVolumeCtrl(uint32_t ctrlID, uint32_t scope, uint32_t elem,
++                                    uint32_t curVal, const char *name)
++{
++    OSDictionary *vol = OSDictionary::withCapacity(12);
++    if (!vol) return 0;
++    OSNumber *n;
++    OSString *s;
++    if ((n = OSNumber::withNumber((unsigned long long)ctrlID, 32))) { vol->setObject("control ID", n); n->release(); }
++    if ((n = OSNumber::withNumber((unsigned long long)kFourCC_levl, 32))) { vol->setObject("base class", n); n->release(); }
++    if ((n = OSNumber::withNumber((unsigned long long)kFourCC_vlme, 32))) { vol->setObject("class", n); n->release(); }
++    if ((n = OSNumber::withNumber((unsigned long long)scope, 32))) { vol->setObject("scope", n); n->release(); }
++    if ((n = OSNumber::withNumber((unsigned long long)elem, 32))) { vol->setObject("element", n); n->release(); }
++    if ((n = OSNumber::withNumber(0ULL, 32))) { vol->setObject("read only", n); n->release(); }
++    if ((n = OSNumber::withNumber(0ULL, 32))) { vol->setObject("variant", n); n->release(); }
++    if ((n = OSNumber::withNumber((unsigned long long)curVal, 32))) { vol->setObject("value", n); n->release(); }
++    if ((n = OSNumber::withNumber(0ULL, 32))) { vol->setObject("minimum value", n); n->release(); }
++    if ((n = OSNumber::withNumber(11ULL, 32))) { vol->setObject("maximum value", n); n->release(); }
++    if ((s = OSString::withCString(name))) { vol->setObject("name", s); s->release(); }
++    OSArray *rmap = OSArray::withCapacity(1);
++    OSDictionary *seg = OSDictionary::withCapacity(4);
++    if (rmap && seg) {
++        if ((n = OSNumber::withNumber(0ULL, 32))) { seg->setObject("start int value", n); n->release(); }
++        uint64_t startDbQ32 = (uint64_t)((int64_t)(-44) << 32);
++        uint64_t stepDbQ32  = (uint64_t)((int64_t)(4) << 32);
++        if ((n = OSNumber::withNumber(startDbQ32, 64))) { seg->setObject("start db value", n); n->release(); }
++        if ((n = OSNumber::withNumber(11ULL, 32))) { seg->setObject("integer steps", n); n->release(); }
++        if ((n = OSNumber::withNumber(stepDbQ32, 64))) { seg->setObject("db per step", n); n->release(); }
++        rmap->setObject(seg);
++        vol->setObject("range map", rmap);
++    }
++    if (seg) seg->release();
++    if (rmap) rmap->release();
++    return vol;
++}
++
++static OSDictionary *makeBoolCtrl(uint32_t ctrlID, uint32_t cls, uint32_t scope, uint32_t elem,
++                                  bool val, bool readOnly, const char *name, uint32_t propSel = 0)
++{
++    OSDictionary *d = OSDictionary::withCapacity(10);
++    if (!d) return 0;
++    OSNumber *n;
++    OSString *s;
++    if ((n = OSNumber::withNumber((unsigned long long)ctrlID, 32))) { d->setObject("control ID", n); n->release(); }
++    if ((n = OSNumber::withNumber((unsigned long long)kFourCC_togl, 32))) { d->setObject("base class", n); n->release(); }
++    if ((n = OSNumber::withNumber((unsigned long long)cls, 32))) { d->setObject("class", n); n->release(); }
++    if ((n = OSNumber::withNumber((unsigned long long)scope, 32))) { d->setObject("scope", n); n->release(); }
++    if ((n = OSNumber::withNumber((unsigned long long)elem, 32))) { d->setObject("element", n); n->release(); }
++    if ((n = OSNumber::withNumber(readOnly ? 1ULL : 0ULL, 32))) { d->setObject("read only", n); n->release(); }
++    if ((n = OSNumber::withNumber(0ULL, 32))) { d->setObject("variant", n); n->release(); }
++    if ((n = OSNumber::withNumber(val ? 1ULL : 0ULL, 32))) { d->setObject("value", n); n->release(); }
++    if ((s = OSString::withCString(name))) { d->setObject("name", s); s->release(); }
++    if (propSel != 0) {
++        OSArray *ps = OSArray::withCapacity(1);
++        if (ps) {
++            if ((n = OSNumber::withNumber((unsigned long long)propSel, 32))) { ps->setObject(n); n->release(); }
++            d->setObject("property selectors", ps);
++            ps->release();
++        }
++    }
++    return d;
++}
++
++static OSDictionary *makeSliderCtrl(uint32_t ctrlID, uint32_t cls, uint32_t scope, uint32_t elem,
++                                    uint32_t val, uint32_t minVal, uint32_t maxVal, bool readOnly,
++                                    const char *name, uint32_t propSel0, uint32_t propSel1)
++{
++    OSDictionary *d = OSDictionary::withCapacity(12);
++    if (!d) return 0;
++    OSNumber *n;
++    OSString *s;
++    if ((n = OSNumber::withNumber((unsigned long long)ctrlID, 32))) { d->setObject("control ID", n); n->release(); }
++    if ((n = OSNumber::withNumber((unsigned long long)kFourCC_sldr, 32))) { d->setObject("base class", n); n->release(); }
++    if ((n = OSNumber::withNumber((unsigned long long)cls, 32))) { d->setObject("class", n); n->release(); }
++    if ((n = OSNumber::withNumber((unsigned long long)scope, 32))) { d->setObject("scope", n); n->release(); }
++    if ((n = OSNumber::withNumber((unsigned long long)elem, 32))) { d->setObject("element", n); n->release(); }
++    if ((n = OSNumber::withNumber(readOnly ? 1ULL : 0ULL, 32))) { d->setObject("read only", n); n->release(); }
++    if ((n = OSNumber::withNumber(0ULL, 32))) { d->setObject("variant", n); n->release(); }
++    if ((n = OSNumber::withNumber((unsigned long long)val, 32))) { d->setObject("value", n); n->release(); }
++    if ((n = OSNumber::withNumber((unsigned long long)minVal, 32))) { d->setObject("minimum value", n); n->release(); }
++    if ((n = OSNumber::withNumber((unsigned long long)maxVal, 32))) { d->setObject("maximum value", n); n->release(); }
++    if ((s = OSString::withCString(name))) { d->setObject("name", s); s->release(); }
++    if (propSel0 != 0) {
++        OSArray *ps = OSArray::withCapacity(2);
++        if (ps) {
++            if ((n = OSNumber::withNumber((unsigned long long)propSel0, 32))) { ps->setObject(n); n->release(); }
++            if (propSel1 != 0 && (n = OSNumber::withNumber((unsigned long long)propSel1, 32))) { ps->setObject(n); n->release(); }
++            d->setObject("property selectors", ps);
++            ps->release();
++        }
++    }
++    return d;
++}
++
++static void addSelectorItem(OSArray *sels, uint32_t fourcc, const char *name)
++{
++    OSDictionary *item = OSDictionary::withCapacity(2);
++    if (!item) return;
++    OSNumber *n = OSNumber::withNumber((unsigned long long)fourcc, 32);
++    OSString *s = OSString::withCString(name);
++    if (n) { item->setObject("value", n); n->release(); }
++    if (s) { item->setObject("name", s); s->release(); }
++    sels->setObject(item);
++    item->release();
++}
++
++OSArray *IOAudio2Device::makeControlsArray(void)
++{
++    OSArray *ctrls = OSArray::withCapacity(22);
++    if (!ctrls) return 0;
++    OSNumber *n;
++    OSDictionary *c;
++
++    /* Output Master (element 0): Volume, Mute, Digital Mute ('dmut') */
++    if ((c = makeVolumeCtrl(kCtrlID_MasterVolume, kFourCC_outp, 0U, volumeStep, "Master Volume"))) { ctrls->setObject(c); c->release(); }
++    if ((c = makeBoolCtrl(kCtrlID_MasterMute, kFourCC_mute, kFourCC_outp, 0U, muted, false, "Master Mute"))) { ctrls->setObject(c); c->release(); }
++    if ((c = makeBoolCtrl(kCtrlID_DigitalMute, kFourCC_dmut, kFourCC_outp, 0U, dmutMuted, false, "Digital Mute", kFourCC_dmut))) { ctrls->setObject(c); c->release(); }
++
++    if (!isSpeakerDevice) {
++        /* Wired Headphones (element 1), LineOut/Aux (elements 2, 3) on Codec */
++        if ((c = makeVolumeCtrl(kCtrlID_HpVolume, kFourCC_outp, 1U, hpVolumeStep, "Headphone Volume"))) { ctrls->setObject(c); c->release(); }
++        if ((c = makeBoolCtrl(kCtrlID_HpMute, kFourCC_mute, kFourCC_outp, 1U, hpMuted, false, "Headphone Mute"))) { ctrls->setObject(c); c->release(); }
++        if ((c = makeBoolCtrl(kCtrlID_HpJack, kFourCC_jack, kFourCC_outp, 1U, jackInserted, true, "Headphone Jack"))) { ctrls->setObject(c); c->release(); }
++        if ((c = makeVolumeCtrl(kCtrlID_LineOutVol, kFourCC_outp, 2U, volumeStep, "LineOut Volume"))) { ctrls->setObject(c); c->release(); }
++        if ((c = makeBoolCtrl(kCtrlID_LineOutMute, kFourCC_mute, kFourCC_outp, 2U, true, false, "LineOut Mute"))) { ctrls->setObject(c); c->release(); }
++        if ((c = makeVolumeCtrl(kCtrlID_AuxOutVol, kFourCC_outp, 3U, volumeStep, "AuxOut Volume"))) { ctrls->setObject(c); c->release(); }
++        if ((c = makeBoolCtrl(kCtrlID_AuxOutMute, kFourCC_mute, kFourCC_outp, 3U, true, false, "AuxOut Mute"))) { ctrls->setObject(c); c->release(); }
++    }
++
++    /* Built-In Speaker (element 4) */
++    if ((c = makeVolumeCtrl(kCtrlID_SpkVolume, kFourCC_outp, 4U, volumeStep, "Speaker Volume"))) { ctrls->setObject(c); c->release(); }
++    if ((c = makeBoolCtrl(kCtrlID_SpkMute, kFourCC_mute, kFourCC_outp, 4U, spkMuted, false, "Speaker Mute"))) { ctrls->setObject(c); c->release(); }
++    if (isSpeakerDevice) {
++        if ((c = makeSliderCtrl(kCtrlID_SpeakerRdc, kFourCC_SRdc, kFourCC_outp, 4U, 8000U, 0U, 65535U, true, "Speaker Rdc", kFourCC_SRdc, kFourCC_SRdN))) {
++            ctrls->setObject(c);
++            c->release();
++        }
++    }
++
++    /* Input Master (element 0) & Wired Mic (element 1) */
++    if ((c = makeVolumeCtrl(kCtrlID_InVolume, kFourCC_inpt, 0U, inVolumeStep, "Input Volume"))) { ctrls->setObject(c); c->release(); }
++    if ((c = makeBoolCtrl(kCtrlID_InMute, kFourCC_mute, kFourCC_inpt, 0U, inMuted, false, "Input Mute"))) { ctrls->setObject(c); c->release(); }
++    if ((c = makeVolumeCtrl(kCtrlID_InHpVolume, kFourCC_inpt, 1U, inVolumeStep, "Headset Mic Volume"))) { ctrls->setObject(c); c->release(); }
++    if ((c = makeBoolCtrl(kCtrlID_InHpMute, kFourCC_mute, kFourCC_inpt, 1U, inMuted, false, "Headset Mic Mute"))) { ctrls->setObject(c); c->release(); }
++    if (!isSpeakerDevice) {
++        if ((c = makeBoolCtrl(kCtrlID_InHpJack, kFourCC_jack, kFourCC_inpt, 1U, false, true, "Headset Mic Jack"))) { ctrls->setObject(c); c->release(); }
++    }
++
++    /* Output Data Source ('slct'/'dsrc'): Speaker ('ispk') / Headphones ('hdpn') */
++    OSDictionary *dsrc = OSDictionary::withCapacity(10);
++    if (dsrc) {
++        if ((n = OSNumber::withNumber((unsigned long long)kCtrlID_DataSource, 32))) { dsrc->setObject("control ID", n); n->release(); }
++        if ((n = OSNumber::withNumber((unsigned long long)kFourCC_slct, 32))) { dsrc->setObject("base class", n); n->release(); }
++        if ((n = OSNumber::withNumber((unsigned long long)kFourCC_dsrc, 32))) { dsrc->setObject("class", n); n->release(); }
++        if ((n = OSNumber::withNumber((unsigned long long)kFourCC_outp, 32))) { dsrc->setObject("scope", n); n->release(); }
++        if ((n = OSNumber::withNumber(0ULL, 32))) { dsrc->setObject("element", n); n->release(); }
++        if ((n = OSNumber::withNumber(0ULL, 32))) { dsrc->setObject("read only", n); n->release(); }
++        if ((n = OSNumber::withNumber(0ULL, 32))) { dsrc->setObject("variant", n); n->release(); }
++        if ((n = OSNumber::withNumber((unsigned long long)activeDataSource, 32))) { dsrc->setObject("value", n); n->release(); }
++        if ((n = OSNumber::withNumber(0ULL, 32))) { dsrc->setObject("multi-selector", n); n->release(); }
++        OSArray *sels = OSArray::withCapacity(2);
++        if (sels) {
++            addSelectorItem(sels, kFourCC_ispk, "Speaker");
++            if (!isSpeakerDevice)
++                addSelectorItem(sels, kFourCC_hdpn, "Headphones");
++            dsrc->setObject("selectors", sels);
++            sels->release();
++        }
++        ctrls->setObject(dsrc);
++        dsrc->release();
++    }
++
++    /* Input Data Source ('slct'/'dsrc', inpt/0):
++     *   Speaker: multi-selector Speaker Protection Monitor subports ('spV0'..'spK1')
++     *   Codec:   single-selector microphone ('imic', 'emic') */
++    OSDictionary *idsrc = OSDictionary::withCapacity(10);
++    if (idsrc) {
++        if ((n = OSNumber::withNumber((unsigned long long)kCtrlID_InDataSource, 32))) { idsrc->setObject("control ID", n); n->release(); }
++        if ((n = OSNumber::withNumber((unsigned long long)kFourCC_slct, 32))) { idsrc->setObject("base class", n); n->release(); }
++        if ((n = OSNumber::withNumber((unsigned long long)kFourCC_dsrc, 32))) { idsrc->setObject("class", n); n->release(); }
++        if ((n = OSNumber::withNumber((unsigned long long)kFourCC_inpt, 32))) { idsrc->setObject("scope", n); n->release(); }
++        if ((n = OSNumber::withNumber(0ULL, 32))) { idsrc->setObject("element", n); n->release(); }
++        if ((n = OSNumber::withNumber(0ULL, 32))) { idsrc->setObject("read only", n); n->release(); }
++        if ((n = OSNumber::withNumber(0ULL, 32))) { idsrc->setObject("variant", n); n->release(); }
++        if (isSpeakerDevice) {
++            if ((n = OSNumber::withNumber(1ULL, 32))) { idsrc->setObject("multi-selector", n); n->release(); }
++            OSArray *vals = OSArray::withCapacity(inSubPortCount > 0 ? inSubPortCount : 1);
++            if (vals) {
++                for (uint32_t i = 0; i < inSubPortCount && i < 16U; ++i) {
++                    if ((n = OSNumber::withNumber((unsigned long long)inSubPorts[i], 32))) {
++                        vals->setObject(n);
++                        n->release();
++                    }
++                }
++                idsrc->setObject("value", vals);
++                vals->release();
++            }
++            OSArray *sels = OSArray::withCapacity(14);
++            if (sels) {
++                addSelectorItem(sels, kFourCC_spV0, "Speaker 0 voltage");
++                addSelectorItem(sels, kFourCC_spI0, "Speaker 0 current");
++                addSelectorItem(sels, kFourCC_spP0, "Speaker 0 power supply voltage");
++                addSelectorItem(sels, kFourCC_spB0, "Speaker 0 boost voltage");
++                addSelectorItem(sels, kFourCC_spF0, "Speaker 0 flags");
++                addSelectorItem(sels, kFourCC_spA0, "Speaker 0 audio");
++                addSelectorItem(sels, kFourCC_spK0, "Speaker 0 keepalive");
++                addSelectorItem(sels, kFourCC_spV1, "Speaker 1 voltage");
++                addSelectorItem(sels, kFourCC_spI1, "Speaker 1 current");
++                addSelectorItem(sels, kFourCC_spP1, "Speaker 1 power supply voltage");
++                addSelectorItem(sels, kFourCC_spB1, "Speaker 1 boost voltage");
++                addSelectorItem(sels, kFourCC_spF1, "Speaker 1 flags");
++                addSelectorItem(sels, kFourCC_spA1, "Speaker 1 audio");
++                addSelectorItem(sels, kFourCC_spK1, "Speaker 1 keepalive");
++                idsrc->setObject("selectors", sels);
++                sels->release();
++            }
++        } else {
++            if ((n = OSNumber::withNumber(0ULL, 32))) { idsrc->setObject("multi-selector", n); n->release(); }
++            if ((n = OSNumber::withNumber((unsigned long long)inDataSource, 32))) { idsrc->setObject("value", n); n->release(); }
++            OSArray *sels = OSArray::withCapacity(2);
++            if (sels) {
++                addSelectorItem(sels, kFourCC_imic, "Internal microphone");
++                addSelectorItem(sels, kFourCC_emic, "External microphone");
++                idsrc->setObject("selectors", sels);
++                sels->release();
++            }
++        }
++        ctrls->setObject(idsrc);
++        idsrc->release();
++    }
++
++    return ctrls;
++}
++
++void IOAudio2Device::publishProperties(void)
++{
++    setProperty("device UID", uidStr);
++    setProperty("device name", uidStr);
++    setProperty("device manufacturer", "Apple Inc.");
++    setProperty("transport type", kFourCC_bltn, 32);
++    setProperty("clock domain", 1ULL, 32);
++    setProperty("sample rate", ((uint64_t)sampleRateHz) << 32, 64);
++    setProperty("io buffer frame size", kRingFrames, 32);
++    setProperty("output latency", 64U, 32);
++    setProperty("input latency", 64U, 32);
++    setProperty("output safety offset", 64U, 32);
++    setProperty("input safety offset", 64U, 32);
++    setProperty("is running", ioRunning ? kOSBooleanTrue : kOSBooleanFalse);
++    setProperty("exclusive access owner", (unsigned long long)exclusiveOwner, 32);
++
++    OSArray *inStreams = OSArray::withCapacity(1);
++    OSDictionary *ist = OSDictionary::withCapacity(8);
++    if (inStreams && ist) {
++        OSNumber *n;
++        if ((n = OSNumber::withNumber(kInStreamID, 32))) { ist->setObject("stream ID", n); n->release(); }
++        if ((n = OSNumber::withNumber(1U, 32))) { ist->setObject("starting channel", n); n->release(); }
++        if ((n = OSNumber::withNumber(0x0201U, 32))) { ist->setObject("terminal type", n); n->release(); }
++        OSDictionary *curFmt = makeFormatDict(sampleRateHz, false);
++        if (curFmt) { ist->setObject("current format", curFmt); curFmt->release(); }
++        OSArray *avail = OSArray::withCapacity(2);
++        if (avail) {
++            OSDictionary *f44 = makeFormatDict(44100U, true);
++            OSDictionary *f48 = makeFormatDict(48000U, true);
++            if (f44) { avail->setObject(f44); f44->release(); }
++            if (f48) { avail->setObject(f48); f48->release(); }
++            ist->setObject("available formats", avail);
++            avail->release();
++        }
++        inStreams->setObject(ist);
++        setProperty("input streams", inStreams);
++    }
++    if (ist) ist->release();
++    if (inStreams) inStreams->release();
++
++    OSArray *outStreams = OSArray::withCapacity(1);
++    OSDictionary *st = OSDictionary::withCapacity(8);
++    if (outStreams && st) {
++        OSNumber *n;
++        if ((n = OSNumber::withNumber(kOutStreamID, 32))) { st->setObject("stream ID", n); n->release(); }
++        if ((n = OSNumber::withNumber(1U, 32))) { st->setObject("starting channel", n); n->release(); }
++        if ((n = OSNumber::withNumber(0x0301U, 32))) { st->setObject("terminal type", n); n->release(); }
++        OSDictionary *curFmt = makeFormatDict(sampleRateHz, false);
++        if (curFmt) { st->setObject("current format", curFmt); curFmt->release(); }
++        OSArray *avail = OSArray::withCapacity(2);
++        if (avail) {
++            OSDictionary *f44 = makeFormatDict(44100U, true);
++            OSDictionary *f48 = makeFormatDict(48000U, true);
++            if (f44) { avail->setObject(f44); f44->release(); }
++            if (f48) { avail->setObject(f48); f48->release(); }
++            st->setObject("available formats", avail);
++            avail->release();
++        }
++        outStreams->setObject(st);
++        setProperty("output streams", outStreams);
++    }
++    if (st) st->release();
++    if (outStreams) outStreams->release();
++
++    OSArray *ctrls = makeControlsArray();
++    if (ctrls) {
++        setProperty("controls", ctrls);
++        ctrls->release();
++    }
++}
++
++void IOAudio2Device::pollJack(void)
++{
++    if (!gpioRegs) return;
++    bool cur = ((gpioRegs[0x48 / 4] & (1U << 3)) != 0);
++    if (cur == jackInserted)
++        return;
++
++    IOLockLock(lock);
++    jackInserted = cur;
++    uint32_t newRoute = jackInserted ? kFourCC_hdpn : kFourCC_ispk;
++    switchOutputRouteLocked(newRoute);
++    publishProperties();
++    postNotificationLocked(kCtrlID_HpJack, kFourCC_cval, jackInserted ? 1U : 0U, 0);
++    postNotificationLocked(kCtrlID_DataSource, kFourCC_cval, activeDataSource, 0);
++    kprintf("A1260 AUDIO: headphone jack %s -> route=%s\n",
++            jackInserted ? "INSERTED" : "REMOVED",
++            activeDataSource == kFourCC_hdpn ? "hdpn" : "ispk");
++    IOLockUnlock(lock);
++}
++
++void IOAudio2Device::onJackTimer(OSObject *owner, IOTimerEventSource *sender)
++{
++    IOAudio2Device *dev = OSDynamicCast(IOAudio2Device, owner);
++    if (dev)
++        dev->pollJack();
++    if (sender)
++        sender->setTimeoutMS(500);
++}
++
++bool IOAudio2Device::start(IOService *provider)
++{
++    if (!IOService::start(provider))
++        return false;
++
++    lock = IOLockAlloc();
++    if (!lock) return false;
++
++    gpioRegs = audio_map_mmio(MT6580_GPIO_PA, 0x1000, &gpioMd, &gpioMap);
++    iocfgRegs = audio_map_mmio(MT6580_IOCFG_L_PA, 0x1000, &iocfgMd, &iocfgMap);
++    afeRegs = audio_map_mmio(MT6580_AFE_PA, 0x10000, &afeMd, &afeMap);
++    if (!afeRegs) {
++        kprintf("A1260 AUDIO: failed to map AFE MMIO\n");
++        return false;
++    }
++
++    statusDesc = IOBufferMemoryDescriptor::withOptions(
++        kIODirectionInOut | kIOMemoryKernelUserShared, 4096, 4096);
++    if (!statusDesc || statusDesc->prepare() != kIOReturnSuccess) {
++        kprintf("A1260 AUDIO: failed to allocate status page\n");
++        return false;
++    }
++    statusBuf = (IOAudio2DeviceStatus *)statusDesc->getBytesNoCopy();
++    bzero(statusBuf, 4096);
++    statusBuf->mSeed = seedCounter;
++
++    /* Dedicated physically contiguous reserved DRAM in 0xbf800000..0xbf810000:
++     *   Speaker: out=0xbf800000, in=0xbf804000
++     *   Codec:   out=0xbf808000, in=0xbf80c000 */
++    dmaPa = isSpeakerDevice ? 0xbf800000U : 0xbf808000U;
++    dmaDesc = IOMemoryDescriptor::withPhysicalAddress(
++        (IOPhysicalAddress)dmaPa, kRingBytes, kIODirectionInOut);
++    dmaMap = dmaDesc ? dmaDesc->map(kIOMapInhibitCache) : 0;
++    if (!dmaMap || !dmaMap->getAddress()) {
++        kprintf("A1260 AUDIO: failed to map DMA ring at 0x%08x\n", (unsigned)dmaPa);
++        return false;
++    }
++    dmaBuf = (uint8_t *)dmaMap->getAddress();
++    bzero(dmaBuf, kRingBytes);
++
++    inDmaPa = isSpeakerDevice ? 0xbf804000U : 0xbf80c000U;
++    inDmaDesc = IOMemoryDescriptor::withPhysicalAddress(
++        (IOPhysicalAddress)inDmaPa, kRingBytes, kIODirectionInOut);
++    inDmaMap = inDmaDesc ? inDmaDesc->map(kIOMapInhibitCache) : 0;
++    if (inDmaMap && inDmaMap->getAddress()) {
++        inDmaBuf = (uint8_t *)inDmaMap->getAddress();
++        bzero(inDmaBuf, kRingBytes);
++    }
++
++    if (isSpeakerDevice) g_mt6580_speaker = this;
++    else g_mt6580_codec = this;
++
++    setName(isSpeakerDevice ? "IOAudio2DeviceSpeaker" : "IOAudio2Device");
++    initAudioHardwareOnce();
++    publishProperties();
++
++    if (!isSpeakerDevice) {
++        workLoop = IOWorkLoop::workLoop();
++        if (workLoop) {
++            jackTimer = IOTimerEventSource::timerEventSource(this, &IOAudio2Device::onJackTimer);
++            if (jackTimer && workLoop->addEventSource(jackTimer) == kIOReturnSuccess)
++                jackTimer->setTimeoutMS(500);
++        }
++    }
++
++    registerService();
++    return true;
++}
++
++IOReturn IOAudio2Device::doStartIO(void)
++{
++    IOLockLock(g_afe_hw_lock);
++    IOLockLock(lock);
++    if (!ioRunning) {
++        if (g_active_afe_dev && g_active_afe_dev != this) {
++            g_active_afe_dev->afeStopLocked();
++        }
++        IOLog("A1260 AUDIO[%s]: startIO rate=%uHz route=%s vol=%u mute=%u\n",
++              uidStr, (unsigned)sampleRateHz,
++              (isSpeakerDevice ? "ispk" : (activeDataSource == kFourCC_hdpn ? "hdpn" : "ispk")),
++              (unsigned)volumeStep, (unsigned)muted);
++        ioRunning = true;
++        afeStartLocked();
++        setProperty("is running", kOSBooleanTrue);
++        postNotificationLocked(0, kFourCC_goin);
++    }
++    IOLockUnlock(lock);
++    IOLockUnlock(g_afe_hw_lock);
++    return kIOReturnSuccess;
++}
++
++IOReturn IOAudio2Device::doStopIO(void)
++{
++    IOLockLock(g_afe_hw_lock);
++    IOLockLock(lock);
++    if (ioRunning) {
++        uint32_t cur = afeRegs ? afeRead(AFE_DL1_CUR) : 0;
++        IOLog("A1260 AUDIO[%s]: stopIO played=%llu irqs=%u spur=%u cur=0x%08x\n",
++              uidStr, (unsigned long long)totalPlayedFrames, (unsigned)a1260_afe_irq_cnt,
++              (unsigned)a1260_afe_irq_spur, (unsigned)cur);
++        ioRunning = false;
++        afeStopLocked();
++        setProperty("is running", kOSBooleanFalse);
++        postNotificationLocked(0, kFourCC_halt);
++    }
++    IOLockUnlock(lock);
++    IOLockUnlock(g_afe_hw_lock);
++    return kIOReturnSuccess;
++}
++
++IOReturn IOAudio2Device::doSetControlValue(uint32_t controlID, uint32_t newVal, uint32_t *actualOut)
++{
++    IOLockLock(lock);
++    uint32_t actual = newVal;
++    switch (controlID) {
++    case kCtrlID_MasterVolume:
++    case kCtrlID_SpkVolume:
++        if (newVal > 11U) newVal = 11U;
++        volumeStep = newVal;
++        actual = volumeStep;
++        applyGainLocked();
++        break;
++    case kCtrlID_HpVolume:
++        if (newVal > 11U) newVal = 11U;
++        hpVolumeStep = newVal;
++        actual = hpVolumeStep;
++        applyGainLocked();
++        break;
++    case kCtrlID_MasterMute:
++        muted = (newVal != 0);
++        actual = muted ? 1U : 0U;
++        applyGainLocked();
++        break;
++    case kCtrlID_DigitalMute:
++        dmutMuted = (newVal != 0);
++        actual = dmutMuted ? 1U : 0U;
++        applyGainLocked();
++        break;
++    case kCtrlID_SpkMute:
++        spkMuted = (newVal != 0);
++        actual = spkMuted ? 1U : 0U;
++        if (!spkMuted && hpMuted) switchOutputRouteLocked(kFourCC_ispk);
++        applyGainLocked();
++        break;
++    case kCtrlID_HpMute:
++        hpMuted = (newVal != 0);
++        actual = hpMuted ? 1U : 0U;
++        if (!hpMuted && spkMuted) switchOutputRouteLocked(kFourCC_hdpn);
++        applyGainLocked();
++        break;
++    case kCtrlID_DataSource:
++        switchOutputRouteLocked(newVal);
++        actual = activeDataSource;
++        break;
++    case kCtrlID_InDataSource:
++        inDataSource = newVal;
++        actual = inDataSource;
++        break;
++    case kCtrlID_HpJack:
++        actual = jackInserted ? 1U : 0U;
++        break;
++    case kCtrlID_InHpJack:
++        actual = 0U;
++        break;
++    case kCtrlID_InVolume:
++    case kCtrlID_InHpVolume:
++        if (newVal > 11U) newVal = 11U;
++        inVolumeStep = newVal;
++        actual = inVolumeStep;
++        break;
++    case kCtrlID_InMute:
++    case kCtrlID_InHpMute:
++        inMuted = (newVal != 0);
++        actual = inMuted ? 1U : 0U;
++        break;
++    default:
++        break;
++    }
++    publishProperties();
++    IOLog("A1260 AUDIO[%s]: setControl id=%u val=0x%x -> actual=0x%x\n",
++          uidStr, (unsigned)controlID, (unsigned)newVal, (unsigned)actual);
++    IOLockUnlock(lock);
++    if (actualOut) *actualOut = actual;
++    return kIOReturnSuccess;
++}
++
++IOReturn IOAudio2Device::doSetMultiSelectorValue(uint32_t controlID, const uint32_t *vals, uint32_t count,
++                                                 uint32_t *outVals, uint32_t *outCount)
++{
++    IOLockLock(lock);
++    uint32_t n = (count > 16U) ? 16U : count;
++    if (controlID == kCtrlID_InDataSource) {
++        inSubPortCount = n;
++        for (uint32_t i = 0; i < n; ++i)
++            inSubPorts[i] = vals[i];
++        publishProperties();
++    }
++    if (outVals && outCount) {
++        uint32_t copyN = (*outCount < n) ? *outCount : n;
++        for (uint32_t i = 0; i < copyN; ++i)
++            outVals[i] = vals[i];
++        *outCount = copyN;
++    }
++    IOLog("A1260 AUDIO[%s]: setMultiSelector id=%u count=%u\n",
++          uidStr, (unsigned)controlID, (unsigned)n);
++    IOLockUnlock(lock);
++    return kIOReturnSuccess;
++}
++
++IOReturn IOAudio2Device::doSetSampleRate(uint64_t rateQ32)
++{
++    uint32_t hz = (uint32_t)(rateQ32 >> 32);
++    if (hz != 44100U && hz != 48000U)
++        hz = 44100U;
++    IOLockLock(lock);
++    kprintf("A1260 AUDIO: setSampleRate %u -> %u Hz\n", (unsigned)sampleRateHz, (unsigned)hz);
++    if (sampleRateHz != hz) {
++        sampleRateHz = hz;
++        if (ioRunning) {
++            afeStopLocked();
++            afeStartLocked();
++        }
++        publishProperties();
++    }
++    IOLockUnlock(lock);
++    return kIOReturnSuccess;
++}
++
++IOReturn IOAudio2Device::doSetStreamFormat(uint32_t streamID, const IOAudio2StreamFormatWire *fmt)
++{
++    (void)streamID;
++    if (!fmt) return kIOReturnBadArgument;
++    return doSetSampleRate(fmt->sampleRateQ32);
++}
++
++IOReturn IOAudio2Device::doSetStreamActive(uint32_t streamID, bool active)
++{
++    (void)streamID;
++    IOLockLock(lock);
++    streamActive = active;
++    IOLockUnlock(lock);
++    return kIOReturnSuccess;
++}
++
++IOReturn IOAudio2Device::doTestBeep(uint32_t freqHz, uint32_t durationMs)
++{
++    if (freqHz < 100U || freqHz > 4000U) freqHz = 440U;
++    if (durationMs < 50U || durationMs > 2000U) durationMs = 250U;
++
++    IOLockLock(lock);
++    bool wasRunning = ioRunning;
++    if (wasRunning)
++        afeStopLocked();
++
++    /* Fill DMA ring with a clean ~-12 dBFS triangle/square-smoothed tone */
++    int16_t *pcm = (int16_t *)dmaBuf;
++    uint32_t halfPeriod = (sampleRateHz / (freqHz * 2U));
++    if (halfPeriod < 4U) halfPeriod = 4U;
++    for (uint32_t i = 0; i < kRingFrames; ++i) {
++        uint32_t phase = i % (halfPeriod * 2U);
++        int32_t tri = (phase < halfPeriod)
++            ? ((int32_t)phase * 12000 / (int32_t)halfPeriod - 6000)
++            : (6000 - (int32_t)(phase - halfPeriod) * 12000 / (int32_t)halfPeriod);
++        pcm[i * 2 + 0] = (int16_t)tri;
++        pcm[i * 2 + 1] = (int16_t)tri;
++    }
++    __sync_synchronize();
++
++    /* Temporarily disable ISR zeroing during test beep */
++    ioRunning = false;
++    afeStartLocked();
++    uint32_t cur0 = afeRead(AFE_DL1_CUR);
++    uint32_t irqs0 = a1260_afe_irq_cnt;
++    IOSleep(durationMs);
++    uint32_t cur1 = afeRead(AFE_DL1_CUR);
++    uint32_t irqs1 = a1260_afe_irq_cnt;
++    afeStopLocked();
++
++    IOLog("A1260 AUDIO: testBeep %uHz %ums done (cur 0x%08x -> 0x%08x, irqs=%u->%u)\n",
++          (unsigned)freqHz, (unsigned)durationMs, (unsigned)cur0, (unsigned)cur1,
++          (unsigned)irqs0, (unsigned)irqs1);
++
++    if (wasRunning) {
++        ioRunning = true;
++        afeStartLocked();
++    }
++    IOLockUnlock(lock);
++    return kIOReturnSuccess;
++}
++
++IOReturn IOAudio2Device::setProperties(OSObject *properties)
++{
++    OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
++    if (!dict) return kIOReturnBadArgument;
++
++    IOLockLock(lock);
++    OSNumber *ownerNum = OSDynamicCast(OSNumber, dict->getObject("exclusive access owner"));
++    if (ownerNum) {
++        uint32_t req = ownerNum->unsigned32BitValue();
++        IOLog("A1260 AUDIO: setProperties exclusive access owner 0x%x -> 0x%x\n",
++              (unsigned)exclusiveOwner, (unsigned)req);
++        exclusiveOwner = req;
++        setProperty("exclusive access owner", (unsigned long long)exclusiveOwner, 32);
++    }
++    IOLockUnlock(lock);
++    return kIOReturnSuccess;
++}
++
++IOReturn IOAudio2Device::newUserClient(task_t task, void *security, UInt32 type,
++                                       OSDictionary *properties, IOUserClient **handler)
++{
++    IOAudio2DeviceUserClient *uc = new IOAudio2DeviceUserClient;
++    if (!uc) return kIOReturnNoMemory;
++    if (!uc->initWithTask(task, security, type, properties) || !uc->attach(this)) {
++        uc->release();
++        return kIOReturnError;
++    }
++    if (!uc->start(this)) {
++        uc->detach(this);
++        uc->release();
++        return kIOReturnError;
++    }
++    IOLog("A1260 AUDIO: newUserClient type=%u attached\n", (unsigned)type);
++    *handler = uc;
++    return kIOReturnSuccess;
++}
++
++/* ============================================================================
++ * IOAudio2DeviceUserClient
++ * ============================================================================ */
++
++bool IOAudio2DeviceUserClient::initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties)
++{
++    if (!IOUserClient::initWithTask(task, security, type, properties))
++        return false;
++    owner = 0;
++    return true;
++}
++
++bool IOAudio2DeviceUserClient::start(IOService *provider)
++{
++    if (!IOUserClient::start(provider))
++        return false;
++    owner = OSDynamicCast(IOAudio2Device, provider);
++    return owner != 0;
++}
++
++IOReturn IOAudio2DeviceUserClient::clientClose(void)
++{
++    if (owner) {
++        owner->unregisterNotifyClient(this);
++        bool wasIoOwner = false;
++        IOLockLock(owner->lock);
++        if (owner->ioOwnerClient == this) {
++            owner->ioOwnerClient = 0;
++            wasIoOwner = true;
++            owner->exclusiveOwner = 0xffffffffU;
++            owner->setProperty("exclusive access owner", (unsigned long long)owner->exclusiveOwner, 32);
++        }
++        IOLockUnlock(owner->lock);
++        if (wasIoOwner) {
++            owner->doStopIO();
++            IOLog("A1260 AUDIO: clientClose (stopped IO & released exclusive owner)\n");
++        }
++    }
++    terminate();
++    return kIOReturnSuccess;
++}
++
++void IOAudio2DeviceUserClient::free(void)
++{
++    if (owner)
++        owner->unregisterNotifyClient(this);
++    IOUserClient::free();
++}
++
++IOReturn IOAudio2DeviceUserClient::registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon)
++{
++    if (!owner) return kIOReturnNotReady;
++    if (type != 0) return kIOReturnBadArgument;
++    owner->registerNotifyClient(this, port, refCon);
++    IOLockLock(owner->lock);
++    owner->ioOwnerClient = this;
++    IOLockUnlock(owner->lock);
++    IOLog("A1260 AUDIO: registerNotificationPort type=%u refCon=0x%x\n", (unsigned)type, (unsigned)refCon);
++    return kIOReturnSuccess;
++}
++
++IOReturn IOAudio2DeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
++                                                       IOMemoryDescriptor **memory)
++{
++    if (!owner || !memory) return kIOReturnNotReady;
++    if ((type & 0xf0000000U) == 0U) {
++        if (!owner->statusDesc) return kIOReturnNoMemory;
++        owner->statusDesc->retain();
++        *memory = owner->statusDesc;
++        if (options) *options = 0;
++        IOLog("A1260 AUDIO: mapMemory status (type=0x%x)\n", (unsigned)type);
++        return kIOReturnSuccess;
++    }
++    if ((type & 0xf0000000U) == 0x10000000U) {
++        uint32_t streamID = type & 0x0fffffffU;
++        if (streamID == kOutStreamID && owner->dmaDesc) {
++            owner->dmaDesc->retain();
++            *memory = owner->dmaDesc;
++            if (options) *options = kIOMapInhibitCache;
++            IOLog("A1260 AUDIO: mapMemory DMA ring out stream=%u (pa=0x%08x bytes=%u)\n",
++                  (unsigned)streamID, (unsigned)owner->dmaPa, (unsigned)kRingBytes);
++            return kIOReturnSuccess;
++        }
++        if (streamID == kInStreamID && owner->inDmaDesc) {
++            owner->inDmaDesc->retain();
++            *memory = owner->inDmaDesc;
++            if (options) *options = kIOMapInhibitCache;
++            IOLog("A1260 AUDIO: mapMemory DMA ring in stream=%u (pa=0x%08x bytes=%u)\n",
++                  (unsigned)streamID, (unsigned)owner->inDmaPa, (unsigned)kRingBytes);
++            return kIOReturnSuccess;
++        }
++        return kIOReturnBadArgument;
++    }
++    kprintf("A1260 AUDIO: mapMemory unsupported type=0x%x\n", (unsigned)type);
++    return kIOReturnUnsupported;
++}
++
++IOReturn IOAudio2DeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++                                                  IOExternalMethodDispatch *, OSObject *, void *)
++{
++    if (!owner || !args) return kIOReturnNotReady;
++
++    switch (selector) {
++    case 0: /* startIO() */
++        IOLockLock(owner->lock);
++        owner->ioOwnerClient = this;
++        IOLockUnlock(owner->lock);
++        return owner->doStartIO();
++
++    case 1: /* stopIO() */
++        return owner->doStopIO();
++
++    case 2: { /* setControlValue(controlID, newValue) -> actualValue */
++        if (args->scalarInputCount < 2) return kIOReturnBadArgument;
++        uint32_t actual = 0;
++        IOReturn kr = owner->doSetControlValue((uint32_t)args->scalarInput[0],
++                                               (uint32_t)args->scalarInput[1], &actual);
++        if (args->scalarOutputCount >= 1)
++            args->scalarOutput[0] = actual;
++        return kr;
++    }
++
++    case 3: /* configChangeAck(inStruct[32]) */
++        return kIOReturnSuccess;
++
++    case 4: { /* setSampleRate(inStruct = uint64_t Q32.32) */
++        if (!args->structureInput || args->structureInputSize < 8)
++            return kIOReturnBadArgument;
++        uint64_t rateQ32 = 0;
++        bcopy(args->structureInput, &rateQ32, sizeof(rateQ32));
++        return owner->doSetSampleRate(rateQ32);
++    }
++
++    case 5: { /* setStreamFormat(inScal[0]=streamID, inStruct[40]) */
++        if (args->scalarInputCount < 1 || !args->structureInput ||
++            args->structureInputSize < sizeof(IOAudio2StreamFormatWire))
++            return kIOReturnBadArgument;
++        IOAudio2StreamFormatWire fmt;
++        bcopy(args->structureInput, &fmt, sizeof(fmt));
++        return owner->doSetStreamFormat((uint32_t)args->scalarInput[0], &fmt);
++    }
++
++    case 6: { /* setStreamActive(inScal[0]=streamID, inScal[1]=active) */
++        if (args->scalarInputCount < 2) return kIOReturnBadArgument;
++        return owner->doSetStreamActive((uint32_t)args->scalarInput[0], args->scalarInput[1] != 0);
++    }
++
++    case 7: /* setDataExchangeBlockActive */
++        return kIOReturnSuccess;
++
++    case 8: { /* setMultiSelectorControlValue (kIOUCStructIStructO: in=[ctrlID, val0..], out=[val0..]) */
++        if (!args->structureInput || args->structureInputSize < sizeof(uint32_t))
++            return kIOReturnBadArgument;
++        const uint32_t *inWords = (const uint32_t *)args->structureInput;
++        uint32_t ctrlID = inWords[0];
++        uint32_t inCount = (uint32_t)(args->structureInputSize / sizeof(uint32_t)) - 1U;
++        uint32_t outCap = (args->structureOutput && args->structureOutputSize >= sizeof(uint32_t))
++            ? (uint32_t)(args->structureOutputSize / sizeof(uint32_t)) : 0U;
++        IOReturn kr = owner->doSetMultiSelectorValue(ctrlID,
++            inCount ? (inWords + 1) : 0, inCount,
++            (uint32_t *)args->structureOutput, &outCap);
++        if (args->structureOutput)
++            args->structureOutputSize = outCap * sizeof(uint32_t);
++        return kr;
++    }
++
++    case 99: { /* Diagnostic standalone hardware test beep */
++        uint32_t freq = (args->scalarInputCount >= 1) ? (uint32_t)args->scalarInput[0] : 440U;
++        uint32_t dur  = (args->scalarInputCount >= 2) ? (uint32_t)args->scalarInput[1] : 300U;
++        return owner->doTestBeep(freq, dur);
++    }
++
++    default:
++        kprintf("A1260 AUDIO: unknown selector %u (inS=%u inB=%u)\n",
++                (unsigned)selector, (unsigned)args->scalarInputCount, (unsigned)args->structureInputSize);
++        return kIOReturnUnsupported;
++    }
++}
++
++extern "C" void mt6580_register_audio(IOService *platform)
++{
++    if (!platform || !PE_mt6580_selected())
++        return;
++
++    if (!g_afe_hw_lock)
++        g_afe_hw_lock = IOLockAlloc();
++
++    IOAudio2Device *codec = new IOAudio2Device;
++    if (codec) {
++        if (codec->initWithRole(false) && codec->attach(platform)) {
++            if (!codec->start(platform))
++                codec->detach(platform);
++        }
++        codec->release();
++    }
++
++    IOAudio2Device *speaker = new IOAudio2Device;
++    if (speaker) {
++        if (speaker->initWithRole(true) && speaker->attach(platform)) {
++            if (!speaker->start(platform))
++                speaker->detach(platform);
++        }
++        speaker->release();
++    }
++}
++#endif
 diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580MaliGPU.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580MaliGPU.cpp
 new file mode 100644
 index 0000000..07d5a76
@@ -8962,12 +10727,995 @@ index 0000000..07d5a76
 +    gpu->release();
 +}
 +#endif
+diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580PMIC.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580PMIC.cpp
+new file mode 100644
+index 0000000..2952735
+--- /dev/null
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580PMIC.cpp
+@@ -0,0 +1,941 @@
++#if BOARD_CONFIG_ARMPBA8
++/*
++ * MT6580 + MT6350 PMIC, PMIC_WRAP, RTC, TOPRGU Reboot/Poweroff, and
++ * IOPMPowerSource (MT6350 AUXADC + TI BQ24296 I2C0 Charger) Driver for A1260.
++ *
++ * Register map verified verbatim against Linux kernel7 for WT6580_WE_N / A1260:
++ *   - drivers/soc/mediatek/mtk-pmic-wrap.c (0x1000f000 WACS2)
++ *   - drivers/rtc/rtc-mt6397.c (MT6350 RTC 0x8000, poweroff BBPU=0x4309)
++ *   - drivers/watchdog/mtk_wdt.c + mt6580-reboot-mode.c (TOPRGU 0x10007000)
++ *   - drivers/power/supply/mt6350-battery.c + bq24296 (I2C0 0x11009000 @ 0x6b)
++ *   - MT6350 TOP_RST_MISC (0x011a) 8s PWRKEY long-press hardware reset
++ */
++
++#include <IOKit/IOService.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/pwr_mgt/IOPMPowerSource.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSBoolean.h>
++#include <libkern/c++/OSString.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSSymbol.h>
++
++#include "MT6580PMIC.h"
++
++extern "C" {
++#include <pexpert/pexpert.h>
++#include <mach/mach_time.h>
++#include <kern/clock.h>
++extern boolean_t PE_mt6580_selected(void);
++extern int (*PE_halt_restart)(unsigned int type);
++}
++
++/* Physical MMIO bases */
++#define MT6580_TOPCKGEN_PA      0x10000000U
++#define MT6580_GPIO_PA          0x10005000U
++#define MT6580_SCPSYS_PA        0x10006000U
++#define MT6580_TOPRGU_PA        0x10007000U
++#define MT6580_PWRAP_PA         0x1000f000U
++#define MT6580_I2C0_PA          0x11009000U
++
++/* TOPCKGEN CG_CTRL1 (+0x24) active-low gate bits */
++#define TOPCKGEN_CG1_I2C0       (1U << 3)
++#define TOPCKGEN_CG1_PMIC_SPI   (1U << 20)
++#define TOPCKGEN_CG1_PMIC_26M   (1U << 29)
++
++/* SCPSYS RF Clock Buffer (shared by AUXADC and MT6350 Audio Codec) */
++#define SCPSYS_RF_CK_BUF_SET    0x0624U
++#define SCPSYS_RF_CK_BUF_CLR    0x0628U
++
++/* TOPRGU WDT registers */
++#define WDT_MODE                0x0000U
++#define WDT_SWRST               0x0014U
++#define WDT_MODE_EN             (1U << 0)
++#define WDT_MODE_EXRST_EN       (1U << 2)
++#define WDT_MODE_IRQ_EN         (1U << 3)
++#define WDT_MODE_AUTO_START     (1U << 4)
++#define WDT_MODE_DUAL_EN        (1U << 6)
++#define WDT_MODE_KEY            0x22000000U
++#define WDT_SWRST_KEY           0x00001209U
++
++/* PMIC_WRAP WACS2 offsets */
++#define PWRAP_WACS2_CMD         0x009cU
++#define PWRAP_WACS2_RDATA       0x00a0U
++#define PWRAP_WACS2_VLDCLR      0x00a4U
++
++/* MT6350 registers */
++#define MT6350_CHR_CON7         0x000eU
++#define MT6350_CID              0x0100U
++#define MT6350_TOP_CKPDN1       0x0108U
++#define MT6350_TOP_CKPDN2       0x010eU
++#define MT6350_TOP_RST_MISC     0x011aU
++#define MT6350_CHRSTATUS        0x0142U
++#define MT6350_DEW_READ_TEST    0x018cU
++
++/* MT6350 AUXADC registers */
++#define MT6350_AUXADC_ADC0      0x0714U /* ch 7 VBAT, ratio 4 */
++#define MT6350_AUXADC_ADC3      0x071aU /* ch 5 BAT_TEMP, ratio 1 */
++#define MT6350_AUXADC_ADC9      0x0726U /* HW wakeup OCV */
++#define MT6350_AUXADC_CON11     0x0758U /* VBUF enable BIT(4) */
++#define MT6350_AUXADC_CON22     0x076eU /* channel request bits */
++
++/* MT6350 RTC registers (base 0x8000) */
++#define MT6350_RTC_BBPU         0x8000U
++#define MT6350_RTC_TC_SEC       0x800aU
++#define MT6350_RTC_TC_MIN       0x800cU
++#define MT6350_RTC_TC_HOU       0x800eU
++#define MT6350_RTC_TC_DOM       0x8010U
++#define MT6350_RTC_TC_DOW       0x8012U
++#define MT6350_RTC_TC_MTH       0x8014U
++#define MT6350_RTC_TC_YEA       0x8016U
++#define MT6350_RTC_PDN1         0x802cU
++#define MT6350_RTC_PROT         0x8036U
++#define MT6350_RTC_WRTGR        0x803cU
++#define MT6350_RTC_CON          0x803eU
++
++/* TI BQ24296 external charger on I2C0 */
++#define BQ24296_ADDR            0x6bU
++#define BQ24296_REG_CTTC        0x05U
++#define BQ24296_REG_SS          0x08U
++#define BQ24296_REG_VPRS        0x0aU
++
++/* Global shared hardware state */
++static IOLock *g_pwrap_lock = 0;
++static bool g_pwrap_inited = false;
++static volatile bool g_pwrap_atomic_halt = false;
++static int g_rf_clk_refcnt = 0;
++
++static IOMemoryDescriptor *g_topckgen_md = 0, *g_scpsys_md = 0, *g_toprgu_md = 0, *g_pwrap_md = 0;
++static IOMemoryMap *g_topckgen_map = 0, *g_scpsys_map = 0, *g_toprgu_map = 0, *g_pwrap_map = 0;
++static volatile uint32_t *g_topckgen = 0;
++static volatile uint32_t *g_scpsys = 0;
++static volatile uint32_t *g_toprgu = 0;
++static volatile uint32_t *g_pwrap = 0;
++
++static volatile uint32_t *map_mmio_keep(uint32_t pa, uint32_t size,
++                                        IOMemoryDescriptor **mdOut, IOMemoryMap **mapOut)
++{
++    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(pa, size, kIODirectionInOut);
++    if (!md) return 0;
++    IOMemoryMap *mp = md->map(kIOMapInhibitCache);
++    if (!mp || !mp->getAddress()) {
++        if (mp) mp->release();
++        md->release();
++        return 0;
++    }
++    *mdOut = md;
++    *mapOut = mp;
++    return (volatile uint32_t *)mp->getAddress();
++}
++
++static inline void pmic_udelay(unsigned us)
++{
++    /* MT6580 GPT6 timebase runs at 13 MHz (13 ticks/us) */
++    uint64_t ticks = (uint64_t)us * 13ULL;
++    uint64_t t0 = mach_absolute_time();
++    while ((mach_absolute_time() - t0) < ticks)
++        __asm__ volatile("" ::: "memory");
++}
++
++static bool pwrap_wait_locked(uint32_t targetFsm, uint32_t *rdataOut)
++{
++    if (!g_pwrap) return false;
++    for (unsigned i = 0; i < 2000; ++i) {
++        uint32_t rdata = g_pwrap[PWRAP_WACS2_RDATA / 4];
++        if (!(rdata & (1U << 21))) {
++            pmic_udelay(10);
++            continue;
++        }
++        uint32_t fsm = (rdata >> 16) & 7U;
++        if (fsm == targetFsm) {
++            if (rdataOut) *rdataOut = rdata;
++            return true;
++        }
++        if (targetFsm == 0U && fsm == 6U) {
++            g_pwrap[PWRAP_WACS2_VLDCLR / 4] = 1U;
++            __sync_synchronize();
++        }
++        pmic_udelay(5);
++    }
++    return false;
++}
++
++static bool pwrap_read_unlocked(uint16_t reg, uint16_t *out)
++{
++    uint32_t rdata = 0;
++    if (!pwrap_wait_locked(0U, 0)) return false;
++    g_pwrap[PWRAP_WACS2_CMD / 4] = (((uint32_t)reg >> 1) << 16);
++    __sync_synchronize();
++    if (!pwrap_wait_locked(6U, &rdata)) return false;
++    g_pwrap[PWRAP_WACS2_VLDCLR / 4] = 1U;
++    __sync_synchronize();
++    if (out) *out = (uint16_t)(rdata & 0xffffU);
++    return true;
++}
++
++static bool pwrap_write_unlocked(uint16_t reg, uint16_t val)
++{
++    if (!pwrap_wait_locked(0U, 0)) return false;
++    g_pwrap[PWRAP_WACS2_CMD / 4] = (1U << 31) | (((uint32_t)reg >> 1) << 16) | (uint32_t)val;
++    __sync_synchronize();
++    return pwrap_wait_locked(0U, 0);
++}
++
++extern "C" void a1260_pwrap_init(void)
++{
++    if (g_pwrap_inited) return;
++    if (!g_pwrap_lock)
++        g_pwrap_lock = IOLockAlloc();
++    if (!g_topckgen)
++        g_topckgen = map_mmio_keep(MT6580_TOPCKGEN_PA, 0x1000, &g_topckgen_md, &g_topckgen_map);
++    if (!g_scpsys)
++        g_scpsys = map_mmio_keep(MT6580_SCPSYS_PA, 0x1000, &g_scpsys_md, &g_scpsys_map);
++    if (!g_toprgu)
++        g_toprgu = map_mmio_keep(MT6580_TOPRGU_PA, 0x1000, &g_toprgu_md, &g_toprgu_map);
++    if (!g_pwrap)
++        g_pwrap = map_mmio_keep(MT6580_PWRAP_PA, 0x1000, &g_pwrap_md, &g_pwrap_map);
++
++    if (g_topckgen) {
++        g_topckgen[0x24 / 4] &= ~(TOPCKGEN_CG1_PMIC_SPI | TOPCKGEN_CG1_PMIC_26M);
++        __sync_synchronize();
++    }
++    g_pwrap_inited = (g_pwrap != 0);
++}
++
++extern "C" bool a1260_pwrap_read(uint16_t reg, uint16_t *out)
++{
++    if (!g_pwrap_inited) a1260_pwrap_init();
++    if (!g_pwrap) return false;
++    bool useLock = (g_pwrap_lock && !g_pwrap_atomic_halt);
++    if (useLock) IOLockLock(g_pwrap_lock);
++    bool ok = pwrap_read_unlocked(reg, out);
++    if (useLock) IOLockUnlock(g_pwrap_lock);
++    return ok;
++}
++
++extern "C" bool a1260_pwrap_write(uint16_t reg, uint16_t val)
++{
++    if (!g_pwrap_inited) a1260_pwrap_init();
++    if (!g_pwrap) return false;
++    bool useLock = (g_pwrap_lock && !g_pwrap_atomic_halt);
++    if (useLock) IOLockLock(g_pwrap_lock);
++    bool ok = pwrap_write_unlocked(reg, val);
++    if (useLock) IOLockUnlock(g_pwrap_lock);
++    return ok;
++}
++
++extern "C" bool a1260_pwrap_update(uint16_t reg, uint16_t mask, uint16_t val)
++{
++    if (!g_pwrap_inited) a1260_pwrap_init();
++    if (!g_pwrap) return false;
++    bool useLock = (g_pwrap_lock && !g_pwrap_atomic_halt);
++    if (useLock) IOLockLock(g_pwrap_lock);
++    uint16_t cur = 0;
++    bool ok = pwrap_read_unlocked(reg, &cur);
++    if (ok) {
++        uint16_t nxt = (uint16_t)((cur & ~mask) | (val & mask));
++        ok = pwrap_write_unlocked(reg, nxt);
++    }
++    if (useLock) IOLockUnlock(g_pwrap_lock);
++    return ok;
++}
++
++extern "C" void a1260_rf_clk_buf_get(void)
++{
++    if (!g_pwrap_inited) a1260_pwrap_init();
++    if (!g_scpsys) return;
++    bool useLock = (g_pwrap_lock && !g_pwrap_atomic_halt);
++    if (useLock) IOLockLock(g_pwrap_lock);
++    if (g_rf_clk_refcnt++ == 0) {
++        g_scpsys[SCPSYS_RF_CK_BUF_SET / 4] = (1U << 31) | (1U << 24);
++        __sync_synchronize();
++        pmic_udelay(200);
++    }
++    if (useLock) IOLockUnlock(g_pwrap_lock);
++}
++
++extern "C" void a1260_rf_clk_buf_put(void)
++{
++    if (!g_scpsys) return;
++    bool useLock = (g_pwrap_lock && !g_pwrap_atomic_halt);
++    if (useLock) IOLockLock(g_pwrap_lock);
++    if (g_rf_clk_refcnt > 0 && --g_rf_clk_refcnt == 0) {
++        g_scpsys[SCPSYS_RF_CK_BUF_CLR / 4] = (1U << 31);
++        __sync_synchronize();
++        g_scpsys[SCPSYS_RF_CK_BUF_SET / 4] = (1U << 24);
++        __sync_synchronize();
++    }
++    if (useLock) IOLockUnlock(g_pwrap_lock);
++}
++
++extern "C" void a1260_topckgen_ungate(uint32_t cg1_clear_mask)
++{
++    if (!g_pwrap_inited) a1260_pwrap_init();
++    if (!g_topckgen) return;
++    bool useLock = (g_pwrap_lock && !g_pwrap_atomic_halt);
++    if (useLock) IOLockLock(g_pwrap_lock);
++    g_topckgen[0x24 / 4] &= ~cg1_clear_mask;
++    __sync_synchronize();
++    if (useLock) IOLockUnlock(g_pwrap_lock);
++}
++
++extern "C" void a1260_topckgen_gate(uint32_t cg1_set_mask)
++{
++    if (!g_pwrap_inited) a1260_pwrap_init();
++    if (!g_topckgen) return;
++    bool useLock = (g_pwrap_lock && !g_pwrap_atomic_halt);
++    if (useLock) IOLockLock(g_pwrap_lock);
++    g_topckgen[0x24 / 4] |= cg1_set_mask;
++    __sync_synchronize();
++    if (useLock) IOLockUnlock(g_pwrap_lock);
++}
++
++/* RTC commit helper (caller holds lock or atomic_halt) */
++static bool rtc_wait_idle(void)
++{
++    for (unsigned i = 0; i < 10000; ++i) {
++        uint16_t bbpu = 0;
++        if (!a1260_pwrap_read(MT6350_RTC_BBPU, &bbpu))
++            return false;
++        if (!(bbpu & (1U << 6))) /* CBUSY == 0 */
++            return true;
++        pmic_udelay(10);
++    }
++    return false;
++}
++
++static bool rtc_commit(uint16_t reg, uint16_t val)
++{
++    if (!a1260_pwrap_write(reg, val)) return false;
++    if (!a1260_pwrap_write(MT6350_RTC_WRTGR, 1U)) return false;
++    return rtc_wait_idle();
++}
++
++static bool rtc_unlock(void)
++{
++    if (!rtc_commit(MT6350_RTC_PROT, 0x586aU)) return false;
++    if (!rtc_commit(MT6350_RTC_PROT, 0x9136U)) return false;
++    return true;
++}
++
++/* Civil date (UTC) to Unix epoch seconds (Howard Hinnant algorithm) */
++static uint64_t civil_to_epoch(uint32_t year, uint32_t mon, uint32_t day,
++                               uint32_t hour, uint32_t min, uint32_t sec)
++{
++    int64_t y = (int64_t)year - (mon <= 2 ? 1 : 0);
++    int64_t era = (y >= 0 ? y : y - 399) / 400;
++    uint32_t yoe = (uint32_t)(y - era * 400);
++    uint32_t doy = (153U * (mon + (mon > 2 ? (uint32_t)-3 : 9U)) + 2U) / 5U + day - 1U;
++    uint32_t doe = yoe * 365U + yoe / 4U - yoe / 100U + doy;
++    int64_t days = era * 146097LL + (int64_t)doe - 719468LL;
++    if (days < 0) return 0;
++    return (uint64_t)days * 86400ULL + (uint64_t)hour * 3600ULL + (uint64_t)min * 60ULL + (uint64_t)sec;
++}
++
++static void mt6580_sync_rtc_at_boot(void)
++{
++    uint16_t s1 = 0, s2 = 0, mi = 0, ho = 0, dom = 0, mth = 0, yea = 0;
++    bool ok = false;
++    for (unsigned tries = 0; tries < 4; ++tries) {
++        if (!a1260_pwrap_read(MT6350_RTC_TC_SEC, &s1)) break;
++        if (!a1260_pwrap_read(MT6350_RTC_TC_MIN, &mi)) break;
++        if (!a1260_pwrap_read(MT6350_RTC_TC_HOU, &ho)) break;
++        if (!a1260_pwrap_read(MT6350_RTC_TC_DOM, &dom)) break;
++        if (!a1260_pwrap_read(MT6350_RTC_TC_MTH, &mth)) break;
++        if (!a1260_pwrap_read(MT6350_RTC_TC_YEA, &yea)) break;
++        if (!a1260_pwrap_read(MT6350_RTC_TC_SEC, &s2)) break;
++        if (s2 >= s1) {
++            ok = true;
++            break;
++        }
++    }
++    if (!ok) {
++        kprintf("A1260 PMIC: RTC read failed\n");
++        return;
++    }
++
++    uint32_t sec  = s1 & 0x3fU;
++    uint32_t min  = mi & 0x3fU;
++    uint32_t hour = ho & 0x1fU;
++    uint32_t day  = dom & 0x1fU;
++    uint32_t mon  = mth & 0x0fU;
++    uint32_t year = 1968U + (yea & 0x7fU);
++
++    if (year >= 2020U && year <= 2090U &&
++        mon >= 1U && mon <= 12U &&
++        day >= 1U && day <= 31U &&
++        hour <= 23U && min <= 59U && sec <= 59U) {
++        uint64_t epoch = civil_to_epoch(year, mon, day, hour, min, sec);
++        clock_set_calendar_microtime((clock_sec_t)epoch, 0);
++        kprintf("A1260 PMIC: RTC synced %04u-%02u-%02u %02u:%02u:%02u UTC (epoch=%u)\n",
++                year, mon, day, hour, min, sec, (unsigned)epoch);
++        IOLog("A1260 PMIC: RTC synced %04u-%02u-%02u %02u:%02u:%02u UTC (epoch=%u)\n",
++              year, mon, day, hour, min, sec, (unsigned)epoch);
++    } else {
++        kprintf("A1260 PMIC: RTC out of range (%04u-%02u-%02u %02u:%02u:%02u), skipping clock sync\n",
++                year, mon, day, hour, min, sec);
++    }
++}
++
++extern "C" void a1260_mt6580_reboot_fastboot(void)
++{
++    g_pwrap_atomic_halt = true;
++    kprintf("A1260 PMIC: rebooting to LK fastboot (RTC_PDN1 BIT13 + TOPRGU)\n");
++    if (rtc_unlock()) {
++        uint16_t pdn1 = 0;
++        if (a1260_pwrap_read(MT6350_RTC_PDN1, &pdn1)) {
++            rtc_commit(MT6350_RTC_PDN1, (uint16_t)(pdn1 | (1U << 13)));
++        }
++    }
++    if (g_toprgu) {
++        uint32_t reg = g_toprgu[WDT_MODE / 4];
++        /* MUST clear AUTO_START (BIT(4)) so LK enters fastboot instead of normal boot */
++        reg &= ~(WDT_MODE_EN | WDT_MODE_IRQ_EN | WDT_MODE_AUTO_START | WDT_MODE_DUAL_EN);
++        reg |= WDT_MODE_EXRST_EN;
++        g_toprgu[WDT_MODE / 4] = reg | WDT_MODE_KEY;
++        __sync_synchronize();
++        for (;;) {
++            g_toprgu[WDT_SWRST / 4] = WDT_SWRST_KEY;
++            __sync_synchronize();
++            pmic_udelay(5000);
++        }
++    }
++    for (;;) __asm__ volatile("wfi");
++}
++
++static int mt6580_halt_restart(unsigned int type)
++{
++    if (type == kPERestartCPU) {
++        g_pwrap_atomic_halt = true;
++        kprintf("A1260 PMIC: PE_halt_restart(kPERestartCPU) -> TOPRGU WDT reset\n");
++        if (g_toprgu) {
++            uint32_t reg = g_toprgu[WDT_MODE / 4];
++            reg &= ~(WDT_MODE_EN | WDT_MODE_IRQ_EN | WDT_MODE_DUAL_EN);
++            reg |= (WDT_MODE_EXRST_EN | WDT_MODE_AUTO_START);
++            g_toprgu[WDT_MODE / 4] = reg | WDT_MODE_KEY;
++            __sync_synchronize();
++            for (;;) {
++                g_toprgu[WDT_SWRST / 4] = WDT_SWRST_KEY;
++                __sync_synchronize();
++                pmic_udelay(5000);
++            }
++        }
++        return 0;
++    }
++
++    if (type == kPEHaltCPU) {
++        g_pwrap_atomic_halt = true;
++        kprintf("A1260 PMIC: PE_halt_restart(kPEHaltCPU) -> MT6350 RTC poweroff\n");
++        if (rtc_unlock()) {
++            uint16_t pdn1 = 0;
++            if (a1260_pwrap_read(MT6350_RTC_PDN1, &pdn1) && (pdn1 & 0x1f00U) == 0U) {
++                uint16_t con = 0;
++                if (a1260_pwrap_read(MT6350_RTC_CON, &con)) {
++                    rtc_commit(MT6350_RTC_CON, (uint16_t)(con | (1U << 5)));
++                }
++            }
++            /* KEY=0x4300 | AUTO=BIT(3) | PWREN=BIT(0), BBPU=BIT(2)=0 */
++            rtc_commit(MT6350_RTC_BBPU, 0x4309U);
++        }
++        for (unsigned i = 0; i < 200; ++i)
++            pmic_udelay(5000);
++        for (;;) __asm__ volatile("wfi");
++    }
++
++    return -1;
++}
++
++/* ============================================================================
++ * AppleMT6350PMUPowerSource : public IOPMPowerSource
++ * ============================================================================ */
++
++class AppleMT6350PMUPowerSource : public IOPMPowerSource
++{
++    OSDeclareDefaultStructors(AppleMT6350PMUPowerSource)
++
++    IOMemoryDescriptor *gpioMd, *i2c0Md;
++    IOMemoryMap *gpioMap, *i2c0Map;
++    volatile uint32_t *gpioRegs;
++    volatile uint32_t *i2c0Regs;
++
++    IOWorkLoop *workLoop;
++    IOTimerEventSource *pollTimer;
++
++    const OSSymbol *symFullyCharged;
++    const OSSymbol *symDesignCapacity;
++    const OSSymbol *symTemperature;
++    const OSSymbol *symInstantAmperage;
++    const OSSymbol *symCapacityEstimated;
++    const OSSymbol *symRawVoltage;
++    const OSSymbol *symRawCurrentCap;
++    const OSSymbol *symAbsCap;
++
++    bool bqPresent;
++    bool rtcSynced;
++    uint32_t smoothedMv;
++    uint32_t pollCount;
++    uint32_t pwrkeyHoldSecs;
++
++    void i2c0Reset(void);
++    bool i2c0ReadReg(uint8_t addr7, uint8_t reg, uint8_t *val);
++    bool i2c0WriteReg(uint8_t addr7, uint8_t reg, uint8_t val);
++    bool initHardware(void);
++    bool readAuxadcUv(unsigned ch, uint16_t resultReg, unsigned ratio, uint32_t *uVOut);
++    uint32_t readVbatMv(void);
++    int32_t readBatTempCentiC(void);
++    uint32_t vbatToPercent(uint32_t ocvMv);
++    void pollBattery(void);
++    static void onTimer(OSObject *owner, IOTimerEventSource *sender);
++
++public:
++    virtual bool init(void);
++    virtual bool start(IOService *provider);
++    virtual void free(void);
++};
++
++OSDefineMetaClassAndStructors(AppleMT6350PMUPowerSource, IOPMPowerSource)
++
++bool AppleMT6350PMUPowerSource::init(void)
++{
++    if (!IOPMPowerSource::init())
++        return false;
++    gpioMd = i2c0Md = 0;
++    gpioMap = i2c0Map = 0;
++    gpioRegs = i2c0Regs = 0;
++    workLoop = 0;
++    pollTimer = 0;
++    symFullyCharged = OSSymbol::withCString("FullyCharged");
++    symDesignCapacity = OSSymbol::withCString("DesignCapacity");
++    symTemperature = OSSymbol::withCString("Temperature");
++    symInstantAmperage = OSSymbol::withCString("InstantAmperage");
++    symCapacityEstimated = OSSymbol::withCString("CapacityEstimated");
++    symRawVoltage = OSSymbol::withCString("AppleRawBatteryVoltage");
++    symRawCurrentCap = OSSymbol::withCString("RawCurrentCapacity");
++    symAbsCap = OSSymbol::withCString("AbsoluteCapacity");
++    bqPresent = false;
++    rtcSynced = false;
++    smoothedMv = 0;
++    pollCount = 0;
++    pwrkeyHoldSecs = 0;
++    return true;
++}
++
++void AppleMT6350PMUPowerSource::free(void)
++{
++    if (pollTimer) {
++        pollTimer->cancelTimeout();
++        if (workLoop) workLoop->removeEventSource(pollTimer);
++        pollTimer->release();
++        pollTimer = 0;
++    }
++    if (workLoop) { workLoop->release(); workLoop = 0; }
++    if (i2c0Map) { i2c0Map->release(); i2c0Map = 0; }
++    if (i2c0Md) { i2c0Md->release(); i2c0Md = 0; }
++    if (gpioMap) { gpioMap->release(); gpioMap = 0; }
++    if (gpioMd) { gpioMd->release(); gpioMd = 0; }
++    if (symFullyCharged) symFullyCharged->release();
++    if (symDesignCapacity) symDesignCapacity->release();
++    if (symTemperature) symTemperature->release();
++    if (symInstantAmperage) symInstantAmperage->release();
++    if (symCapacityEstimated) symCapacityEstimated->release();
++    if (symRawVoltage) symRawVoltage->release();
++    if (symRawCurrentCap) symRawCurrentCap->release();
++    if (symAbsCap) symAbsCap->release();
++    IOPMPowerSource::free();
++}
++
++void AppleMT6350PMUPowerSource::i2c0Reset(void)
++{
++    if (!i2c0Regs) return;
++    i2c0Regs[0x50 / 4] = 1U; __sync_synchronize(); pmic_udelay(20);
++    i2c0Regs[0x54 / 4] = 0U;
++    i2c0Regs[0x40 / 4] = 3U;
++    i2c0Regs[0x28 / 4] = 0x8001U;
++    i2c0Regs[0x20 / 4] = 0x0126U;
++    i2c0Regs[0x1c / 4] = 2U;
++    i2c0Regs[0x08 / 4] = 0U;
++    i2c0Regs[0x0c / 4] = 0xffffU;
++    i2c0Regs[0x38 / 4] = 1U;
++    __sync_synchronize();
++}
++
++bool AppleMT6350PMUPowerSource::i2c0ReadReg(uint8_t addr7, uint8_t reg, uint8_t *val)
++{
++    if (!i2c0Regs || !val) return false;
++    i2c0Regs[0x38 / 4] = 1U;
++    i2c0Regs[0x0c / 4] = 0xffffU;
++    i2c0Regs[0x10 / 4] = 0x7aU;
++    i2c0Regs[0x04 / 4] = ((uint32_t)addr7) << 1;
++    i2c0Regs[0x14 / 4] = 1U;
++    i2c0Regs[0x6c / 4] = 1U;
++    i2c0Regs[0x18 / 4] = 2U;
++    i2c0Regs[0x00 / 4] = reg;
++    __sync_synchronize();
++    i2c0Regs[0x24 / 4] = 1U;
++    __sync_synchronize();
++    uint32_t stat = 0;
++    for (unsigned i = 0; i < 500; ++i) {
++        stat = i2c0Regs[0x0c / 4];
++        if (stat) break;
++        pmic_udelay(10);
++    }
++    if (stat) i2c0Regs[0x0c / 4] = stat;
++    if ((stat & 0x0eU) || !(stat & 1U)) {
++        i2c0Reset();
++        return false;
++    }
++    *val = (uint8_t)(i2c0Regs[0x00 / 4] & 0xffU);
++    return true;
++}
++
++bool AppleMT6350PMUPowerSource::i2c0WriteReg(uint8_t addr7, uint8_t reg, uint8_t val)
++{
++    if (!i2c0Regs) return false;
++    i2c0Regs[0x38 / 4] = 1U;
++    i2c0Regs[0x0c / 4] = 0xffffU;
++    i2c0Regs[0x10 / 4] = 0x28U;
++    i2c0Regs[0x04 / 4] = ((uint32_t)addr7) << 1;
++    i2c0Regs[0x14 / 4] = 2U;
++    i2c0Regs[0x18 / 4] = 1U;
++    i2c0Regs[0x00 / 4] = reg;
++    i2c0Regs[0x00 / 4] = val;
++    __sync_synchronize();
++    i2c0Regs[0x24 / 4] = 1U;
++    __sync_synchronize();
++    uint32_t stat = 0;
++    for (unsigned i = 0; i < 500; ++i) {
++        stat = i2c0Regs[0x0c / 4];
++        if (stat) break;
++        pmic_udelay(10);
++    }
++    if (stat) i2c0Regs[0x0c / 4] = stat;
++    if ((stat & 0x0eU) || !(stat & 1U)) {
++        i2c0Reset();
++        return false;
++    }
++    return true;
++}
++
++bool AppleMT6350PMUPowerSource::initHardware(void)
++{
++    /* 1. Initialize MT6350 AUXADC & BATON detection */
++    a1260_pwrap_update(MT6350_TOP_CKPDN1, (uint16_t)(1U << 15), 0);
++    a1260_pwrap_update(MT6350_TOP_CKPDN2, 0x0070U, 0);
++    a1260_pwrap_update(MT6350_AUXADC_CON11, (uint16_t)(1U << 4), (uint16_t)(1U << 4));
++    a1260_pwrap_update(MT6350_CHR_CON7, 0x0005U, 0x0005U);
++
++    /* 2. Ungate I2C0 clock + pinmux GPIO58/GPIO61 mode 1 for TI BQ24296 */
++    a1260_topckgen_ungate(TOPCKGEN_CG1_I2C0);
++    gpioRegs = map_mmio_keep(MT6580_GPIO_PA, 0x1000, &gpioMd, &gpioMap);
++    i2c0Regs = map_mmio_keep(MT6580_I2C0_PA, 0x1000, &i2c0Md, &i2c0Map);
++    if (gpioRegs) {
++        /* GPIO58 (mode reg 0x54 + (58/8)*0x10 = 0xc4, shift (58%8)*4 = 8) -> mode 1 */
++        /* GPIO61 (mode reg 0xc4, shift (61%8)*4 = 20) -> mode 1 */
++        uint32_t v = gpioRegs[0xc4 / 4];
++        v = (v & ~((0xfU << 8) | (0xfU << 20))) | (1U << 8) | (1U << 20);
++        gpioRegs[0xc4 / 4] = v;
++        __sync_synchronize();
++    }
++    if (i2c0Regs) {
++        i2c0Reset();
++        uint8_t vprs = 0;
++        if (i2c0ReadReg(BQ24296_ADDR, BQ24296_REG_VPRS, &vprs) && ((vprs >> 5) & 7U) == 1U) {
++            bqPresent = true;
++            uint8_t cttc = 0, ss = 0;
++            if (i2c0ReadReg(BQ24296_ADDR, BQ24296_REG_CTTC, &cttc)) {
++                /* Clear WATCHDOG[5:4] so BQ24296 stays in host mode */
++                if (cttc & 0x30U)
++                    i2c0WriteReg(BQ24296_ADDR, BQ24296_REG_CTTC, (uint8_t)(cttc & ~0x30U));
++            }
++            i2c0ReadReg(BQ24296_ADDR, BQ24296_REG_SS, &ss);
++            kprintf("A1260 PMIC: TI BQ24296 charger ready (VPRS=0x%02x SS=0x%02x CTTC=0x%02x)\n",
++                    (unsigned)vprs, (unsigned)ss, (unsigned)cttc);
++            IOLog("A1260 PMIC: TI BQ24296 charger ready (VPRS=0x%02x SS=0x%02x CTTC=0x%02x)\n",
++                  (unsigned)vprs, (unsigned)ss, (unsigned)cttc);
++        } else {
++            kprintf("A1260 PMIC: BQ24296 probe failed (VPRS=0x%02x), using PMIC VBUS fallback\n",
++                    (unsigned)vprs);
++        }
++    }
++    return true;
++}
++
++bool AppleMT6350PMUPowerSource::readAuxadcUv(unsigned ch, uint16_t resultReg, unsigned ratio, uint32_t *uVOut)
++{
++    uint16_t bit = (uint16_t)(1U << ch);
++    a1260_rf_clk_buf_get();
++    bool ok = false;
++    if (a1260_pwrap_update(MT6350_AUXADC_CON22, bit, 0) &&
++        a1260_pwrap_update(MT6350_AUXADC_CON22, bit, bit)) {
++        pmic_udelay(400);
++        for (unsigned i = 0; i < 30; ++i) {
++            uint16_t raw = 0;
++            if (a1260_pwrap_read(resultReg, &raw) && (raw & 0x8000U)) {
++                uint64_t uV = ((uint64_t)(raw & 0x7fffU) * (uint64_t)ratio * 1800000ULL) / 32768ULL;
++                *uVOut = (uint32_t)uV;
++                ok = true;
++                break;
++            }
++            pmic_udelay(1000);
++        }
++    }
++    a1260_rf_clk_buf_put();
++    return ok;
++}
++
++uint32_t AppleMT6350PMUPowerSource::readVbatMv(void)
++{
++    uint32_t sum = 0;
++    unsigned valid = 0;
++    for (unsigned i = 0; i < 5; ++i) {
++        uint32_t uV = 0;
++        if (readAuxadcUv(7U, MT6350_AUXADC_ADC0, 4U, &uV)) {
++            uint32_t mV = uV / 1000U;
++            if (mV >= 2000U && mV <= 5000U) {
++                sum += mV;
++                ++valid;
++            }
++        }
++    }
++    if (valid == 0) return smoothedMv ? smoothedMv : 3900U;
++    return sum / valid;
++}
++
++int32_t AppleMT6350PMUPowerSource::readBatTempCentiC(void)
++{
++    static const uint32_t ntcLut[17] = {
++        68237, 53650, 42506, 33892, 27219, 22021, 17926, 14674,
++        12081, 10000,  8315,  6948,  5834,  4917,  4161,  3535, 3014
++    };
++    uint32_t uV = 0;
++    if (!readAuxadcUv(5U, MT6350_AUXADC_ADC3, 1U, &uV))
++        return 2950;
++    if (uV < 100000U || uV > 1700000U)
++        return 2950;
++    uint64_t rPar = (16900ULL * (uint64_t)uV) / (1800000ULL - (uint64_t)uV);
++    if (rPar >= 26500ULL)
++        return 2950;
++    uint32_t rNtc = (uint32_t)((rPar * 27000ULL) / (27000ULL - rPar));
++    if (rNtc >= ntcLut[0]) return -2000;
++    if (rNtc <= ntcLut[16]) return 6000;
++    for (unsigned i = 0; i < 16; ++i) {
++        if (rNtc <= ntcLut[i] && rNtc >= ntcLut[i + 1]) {
++            int32_t tLo = -2000 + (int32_t)i * 500;
++            uint32_t span = ntcLut[i] - ntcLut[i + 1];
++            uint32_t delta = ntcLut[i] - rNtc;
++            return tLo + (int32_t)((delta * 500U) / (span ? span : 1U));
++        }
++    }
++    return 2950;
++}
++
++uint32_t AppleMT6350PMUPowerSource::vbatToPercent(uint32_t ocvMv)
++{
++    /* 25C OCV curve for A1260 1850 mAh Li-Ion cell (from mt6350-battery-profile.h) */
++    static const struct { uint16_t mv; uint8_t pct; } curve[] = {
++        { 4173, 100 }, { 4082, 90 }, { 3987, 80 }, { 3935, 70 },
++        { 3866,  60 }, { 3817, 50 }, { 3790, 40 }, { 3770, 30 },
++        { 3742,  20 }, { 3693, 10 }, { 3679,  5 }, { 3491,  1 },
++        { 3393,   0 }
++    };
++    if (ocvMv >= curve[0].mv) return 100U;
++    for (unsigned i = 0; i + 1 < sizeof(curve) / sizeof(curve[0]); ++i) {
++        if (ocvMv >= curve[i + 1].mv) {
++            uint32_t mvSpan = curve[i].mv - curve[i + 1].mv;
++            uint32_t pctSpan = curve[i].pct - curve[i + 1].pct;
++            uint32_t pct = curve[i + 1].pct + ((ocvMv - curve[i + 1].mv) * pctSpan) / (mvSpan ? mvSpan : 1U);
++            return pct < 1U ? 1U : pct;
++        }
++    }
++    return 1U;
++}
++
++void AppleMT6350PMUPowerSource::pollBattery(void)
++{
++    uint16_t chrStatus = 0, chrCon7 = 0;
++    a1260_pwrap_read(MT6350_CHRSTATUS, &chrStatus);
++    a1260_pwrap_read(MT6350_CHR_CON7, &chrCon7);
++
++    bool vbusOnline = (chrStatus & (1U << 4)) != 0;
++    bool batInstalled = (chrCon7 & (1U << 12)) == 0;
++
++    uint8_t bqSS = 0;
++    bool bqOk = bqPresent && i2c0ReadReg(BQ24296_ADDR, BQ24296_REG_SS, &bqSS);
++    uint8_t chrgStat = bqOk ? ((bqSS >> 4) & 3U) : 0U;
++    bool pgStat = bqOk ? (((bqSS >> 2) & 1U) != 0) : false;
++
++    bool extConn = vbusOnline || pgStat;
++    bool fullyCharged = extConn && bqOk && (chrgStat == 3U);
++    bool isChargingNow = extConn && !fullyCharged && (!bqOk || chrgStat == 1U || chrgStat == 2U);
++
++    uint32_t rawMv = readVbatMv();
++    if (smoothedMv == 0)
++        smoothedMv = rawMv;
++    else
++        smoothedMv = (smoothedMv * 3U + rawMv + 2U) / 4U;
++
++    /* Mild IR-drop compensation while actively charging so % doesn't jump wildly */
++    uint32_t ocvMv = smoothedMv;
++    if (isChargingNow && ocvMv > 3500U)
++        ocvMv -= 80U;
++    uint32_t pct = fullyCharged ? 100U : vbatToPercent(ocvMv);
++    if (pct < 1U) pct = 1U;
++    if (pct > 100U) pct = 100U;
++
++    int32_t tempCentiC = readBatTempCentiC();
++    int32_t amp = isChargingNow ? 500 : (extConn ? 0 : -200);
++    uint32_t rawCapMah = (pct * 1850U) / 100U;
++
++    setBatteryInstalled(batInstalled);
++    setExternalConnected(extConn);
++    setExternalChargeCapable(extConn);
++    setIsCharging(isChargingNow);
++    setAtWarnLevel(false);
++    setAtCriticalLevel(false); /* CRITICAL: never trigger SpringBoard instant shutdown */
++    setCurrentCapacity(rawCapMah ? rawCapMah : 18U);
++    setMaxCapacity(1850U);
++    setVoltage(smoothedMv);
++    setAmperage(amp);
++    setTimeRemaining(65535);
++    setCycleCount(1U);
++    setAdapterInfo(0);
++
++    if (symFullyCharged) setPSProperty(symFullyCharged, fullyCharged ? kOSBooleanTrue : kOSBooleanFalse);
++    if (symCapacityEstimated) setPSProperty(symCapacityEstimated, kOSBooleanFalse);
++
++    OSNumber *n;
++    if (symDesignCapacity && (n = OSNumber::withNumber(1850U, 32))) {
++        setPSProperty(symDesignCapacity, n); n->release();
++    }
++    if (symTemperature && (n = OSNumber::withNumber((uint32_t)tempCentiC, 32))) {
++        setPSProperty(symTemperature, n); n->release();
++    }
++    if (symInstantAmperage && (n = OSNumber::withNumber((uint32_t)amp, 32))) {
++        setPSProperty(symInstantAmperage, n); n->release();
++    }
++    if (symRawVoltage && (n = OSNumber::withNumber(rawMv, 32))) {
++        setPSProperty(symRawVoltage, n); n->release();
++    }
++    if (symRawCurrentCap && (n = OSNumber::withNumber(rawCapMah, 32))) {
++        setPSProperty(symRawCurrentCap, n); n->release();
++    }
++    if (symAbsCap && (n = OSNumber::withNumber(rawCapMah, 32))) {
++        setPSProperty(symAbsCap, n); n->release();
++    }
++
++    updateStatus();
++
++    if (pollCount == 0 || (pollCount % 12U) == 0) {
++        if (pollCount == 0)
++            kprintf("A1260 PMIC: bat=%u%% vbat=%umV (raw=%umV) temp=%d.%02dC ext=%u chg=%u full=%u bqSS=0x%02x\n",
++                    (unsigned)pct, (unsigned)smoothedMv, (unsigned)rawMv,
++                    (int)(tempCentiC / 100), (int)((tempCentiC < 0 ? -tempCentiC : tempCentiC) % 100),
++                    (unsigned)extConn, (unsigned)isChargingNow, (unsigned)fullyCharged, (unsigned)bqSS);
++        IOLog("A1260 PMIC: bat=%u%% vbat=%umV (raw=%umV) temp=%d.%02dC ext=%u chg=%u full=%u bqSS=0x%02x\n",
++              (unsigned)pct, (unsigned)smoothedMv, (unsigned)rawMv,
++              (int)(tempCentiC / 100), (int)((tempCentiC < 0 ? -tempCentiC : tempCentiC) % 100),
++              (unsigned)extConn, (unsigned)isChargingNow, (unsigned)fullyCharged, (unsigned)bqSS);
++    }
++    ++pollCount;
++}
++
++void AppleMT6350PMUPowerSource::onTimer(OSObject *owner, IOTimerEventSource *sender)
++{
++    AppleMT6350PMUPowerSource *self = OSDynamicCast(AppleMT6350PMUPowerSource, owner);
++    if (self) {
++        if (!self->rtcSynced && self->pollCount >= 2U) {
++            self->rtcSynced = true;
++            mt6580_sync_rtc_at_boot();
++        }
++        /* Monitor MT6350 PWRKEY debounced state (0x0142 BIT(1), active-low) every 1s */
++        uint16_t chrSt = 0xffffU;
++        if (a1260_pwrap_read(MT6350_CHRSTATUS, &chrSt) && !(chrSt & (1U << 1))) {
++            ++self->pwrkeyHoldSecs;
++            if (self->pwrkeyHoldSecs >= 5U) {
++                kprintf("A1260 PMIC: PWRKEY held %us -> TOPRGU reboot!\n", (unsigned)self->pwrkeyHoldSecs);
++                mt6580_halt_restart(kPERestartCPU);
++            }
++        } else {
++            self->pwrkeyHoldSecs = 0;
++        }
++        /* Poll full battery/charger status every 5 seconds */
++        if ((self->pollCount % 5U) == 0)
++            self->pollBattery();
++        else
++            ++self->pollCount;
++    }
++    if (sender)
++        sender->setTimeoutMS(1000);
++}
++
++bool AppleMT6350PMUPowerSource::start(IOService *provider)
++{
++    if (!IOPMPowerSource::start(provider))
++        return false;
++
++    setName("AppleMT6350PMUPowerSource");
++    initHardware();
++    pollBattery();
++
++    workLoop = IOWorkLoop::workLoop();
++    if (workLoop) {
++        pollTimer = IOTimerEventSource::timerEventSource(this, &AppleMT6350PMUPowerSource::onTimer);
++        if (pollTimer && workLoop->addEventSource(pollTimer) == kIOReturnSuccess) {
++            pollTimer->setTimeoutMS(1000);
++        }
++    }
++
++    registerService();
++    return true;
++}
++
++extern "C" void mt6580_register_pmic(IOService *platform)
++{
++    if (!platform || !PE_mt6580_selected())
++        return;
++
++    a1260_pwrap_init();
++
++    uint16_t dew = 0, cid = 0;
++    bool dewOk = a1260_pwrap_read(MT6350_DEW_READ_TEST, &dew);
++    bool cidOk = a1260_pwrap_read(MT6350_CID, &cid);
++    kprintf("A1260 PMIC: MT6350 probe dew=%u(0x%04x) cid=%u(0x%04x)\n",
++            (unsigned)dewOk, (unsigned)dew, (unsigned)cidOk, (unsigned)cid);
++    IOLog("A1260 PMIC: MT6350 probe dew=%u(0x%04x) cid=%u(0x%04x)\n",
++          (unsigned)dewOk, (unsigned)dew, (unsigned)cidOk, (unsigned)cid);
++
++    /*
++     * Configure MT6350 1-key PWRKEY 8s hardware long-press reset matching
++     * Linux drivers/input/keyboard/mtk-pmic-keys.c verbatim:
++     * ONLY touch bits [9:8] (TD=0 -> 8s), bit 6 (PWRKEY_RST_EN=1), bit 5 (HOMEKEY_RST_EN=0).
++     * NEVER clear bit 0 (hardware reset line)!
++     */
++    uint16_t rstMisc = 0, rstAfter = 0;
++    if (a1260_pwrap_read(MT6350_TOP_RST_MISC, &rstMisc)) {
++        uint16_t newRst = (uint16_t)((rstMisc & ~0x0360U) | 0x0040U);
++        a1260_pwrap_write(MT6350_TOP_RST_MISC, newRst);
++        a1260_pwrap_read(MT6350_TOP_RST_MISC, &rstAfter);
++        kprintf("A1260 PMIC: TOP_RST_MISC 0x%04x -> 0x%04x (rb=0x%04x, 8s PWRKEY hw reset ON)\n",
++                (unsigned)rstMisc, (unsigned)newRst, (unsigned)rstAfter);
++        IOLog("A1260 PMIC: TOP_RST_MISC 0x%04x -> 0x%04x (rb=0x%04x, 8s PWRKEY hw reset ON)\n",
++              (unsigned)rstMisc, (unsigned)newRst, (unsigned)rstAfter);
++    }
++
++    /* Wire clean software reboot (TOPRGU) and poweroff (MT6350 RTC BBPU) */
++    PE_halt_restart = mt6580_halt_restart;
++
++    /* Publish IOPMPowerSource (also syncs MT6350 RTC on first timer tick after commpage_populate) */
++    AppleMT6350PMUPowerSource *ps = new AppleMT6350PMUPowerSource;
++    if (ps) {
++        if (ps->init() && ps->attach(platform)) {
++            if (!ps->start(platform))
++                ps->detach(platform);
++        }
++        ps->release();
++    }
++}
++#endif
+diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580PMIC.h b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580PMIC.h
+new file mode 100644
+index 0000000..9180673
+--- /dev/null
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580PMIC.h
+@@ -0,0 +1,30 @@
++#ifndef _MT6580_PMIC_H_
++#define _MT6580_PMIC_H_
++
++#include <stdint.h>
++#include <stdbool.h>
++
++#ifdef __cplusplus
++class IOService;
++extern "C" {
++#endif
++
++void a1260_pwrap_init(void);
++bool a1260_pwrap_read(uint16_t reg, uint16_t *out);
++bool a1260_pwrap_write(uint16_t reg, uint16_t val);
++bool a1260_pwrap_update(uint16_t reg, uint16_t mask, uint16_t val);
++
++void a1260_rf_clk_buf_get(void);
++void a1260_rf_clk_buf_put(void);
++
++void a1260_topckgen_ungate(uint32_t cg1_clear_mask);
++void a1260_topckgen_gate(uint32_t cg1_set_mask);
++
++void a1260_mt6580_reboot_fastboot(void);
++
++#ifdef __cplusplus
++void mt6580_register_pmic(IOService *platform);
++}
++#endif
++
++#endif /* _MT6580_PMIC_H_ */
 diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580WiFi.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580WiFi.cpp
 new file mode 100644
-index 0000000..ed71916
+index 0000000..237c2ac
 --- /dev/null
 +++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580WiFi.cpp
-@@ -0,0 +1,1248 @@
+@@ -0,0 +1,1220 @@
 +#if BOARD_CONFIG_ARMPBA8
 +/*
 + * MT6580 CONNSYS + Integrated AHB Wi-Fi Hardware Bridge for A1260 iOS 6.1.3.
@@ -8990,6 +11738,7 @@ index 0000000..ed71916
 +#include <libkern/c++/OSString.h>
 +#include <libkern/c++/OSData.h>
 +#include <libkern/c++/OSBoolean.h>
++#include "MT6580PMIC.h"
 +
 +extern "C" {
 +#include <pexpert/pexpert.h>
@@ -9148,51 +11897,22 @@ index 0000000..ed71916
 +        __asm__ volatile("" ::: "memory");
 +}
 +
-+static bool wifi_pwrap_wait(volatile uint32_t *pw, uint32_t targetFsm, uint32_t *rdataOut)
-+{
-+    for (unsigned i = 0; i < 4000; ++i) {
-+        uint32_t rdata = pw[0xa0 / 4];
-+        uint32_t fsm = (rdata >> 16) & 7U;
-+        if (fsm == targetFsm) {
-+            if (rdataOut) *rdataOut = rdata;
-+            return true;
-+        }
-+        if (targetFsm == 0U && fsm == 6U) {
-+            pw[0xa4 / 4] = 1U;
-+            __sync_synchronize();
-+        }
-+        wifi_udelay(5);
-+    }
-+    return false;
-+}
-+
 +static bool wifi_pwrap_read(volatile uint32_t *pw, uint16_t reg, uint16_t *out)
 +{
-+    uint32_t rdata = 0;
-+    if (!wifi_pwrap_wait(pw, 0U, 0)) return false;
-+    pw[0x9c / 4] = (((uint32_t)reg >> 1) << 16);
-+    __sync_synchronize();
-+    if (!wifi_pwrap_wait(pw, 6U, &rdata)) return false;
-+    pw[0xa4 / 4] = 1U;
-+    __sync_synchronize();
-+    if (out) *out = (uint16_t)(rdata & 0xffffU);
-+    return true;
++    (void)pw;
++    return a1260_pwrap_read(reg, out);
 +}
 +
 +static bool wifi_pwrap_write(volatile uint32_t *pw, uint16_t reg, uint16_t val)
 +{
-+    if (!wifi_pwrap_wait(pw, 0U, 0)) return false;
-+    pw[0x9c / 4] = (1U << 31) | (((uint32_t)reg >> 1) << 16) | (uint32_t)val;
-+    __sync_synchronize();
-+    return wifi_pwrap_wait(pw, 0U, 0);
++    (void)pw;
++    return a1260_pwrap_write(reg, val);
 +}
 +
 +static bool wifi_pwrap_update(volatile uint32_t *pw, uint16_t reg, uint16_t mask, uint16_t val)
 +{
-+    uint16_t cur = 0;
-+    if (!wifi_pwrap_read(pw, reg, &cur)) return false;
-+    uint16_t nxt = (uint16_t)((cur & ~mask) | (val & mask));
-+    return wifi_pwrap_write(pw, reg, nxt);
++    (void)pw;
++    return a1260_pwrap_update(reg, mask, val);
 +}
 +
 +/*
@@ -10578,19 +13298,21 @@ index 7cd9ba3..4b3ed5b 100644
  	    matching = IOBSDNameMatching( look );
  	}
 diff --git a/xnu/iokit/conf/files.arm b/xnu/iokit/conf/files.arm
-index ce77489..ac03359 100644
+index ce77489..73b695a 100644
 --- a/xnu/iokit/conf/files.arm
 +++ b/xnu/iokit/conf/files.arm
-@@ -14,6 +14,8 @@ iokit/Drivers//KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp        optional
+@@ -14,6 +14,10 @@ iokit/Drivers//KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp        optional
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabDisplay.cpp     optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabPointer.cpp     optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabHIDTouch.cpp    optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580MaliGPU.cpp      optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580PMIC.cpp         optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580Audio.cpp        optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580WiFi.cpp         optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleS5L8930XIO.cpp    optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMSoftIICController.cpp	optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMNMI.cpp        optional iokitcpp
-@@ -43,6 +45,8 @@ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabPL181.cpp optional iokit
+@@ -43,6 +47,8 @@ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabPL181.cpp optional iokit
  
  # Retained actual018 read-only Leo SD/HFS source objects
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoSDCC2.cpp optional iokitcpp
@@ -16932,10 +19654,10 @@ index eabcae1..5fdad0b 100644
  }
 diff --git a/xnu/pexpert/arm/pe_mt6580.c b/xnu/pexpert/arm/pe_mt6580.c
 new file mode 100644
-index 0000000..d1809f8
+index 0000000..48a9eb9
 --- /dev/null
 +++ b/xnu/pexpert/arm/pe_mt6580.c
-@@ -0,0 +1,760 @@
+@@ -0,0 +1,809 @@
 +/* MT6580 Platform Expert clock and GICv2 CPU interface. */
 +
 +#include <mach/mach_types.h>
@@ -16971,9 +19693,11 @@ index 0000000..d1809f8
 +    MT6580_MALI_PP0_IRQ = 32 + 146,
 +    MT6580_MALI_PP1_IRQ = 32 + 148,
 +    MT6580_BTIF_SPI = 67,
++    MT6580_AFE_SPI = 80,
 +    MT6580_BGF_SPI = 154,
 +    MT6580_WLAN_SPI = 155,
 +    MT6580_BTIF_IRQ = 32 + 67,
++    MT6580_AFE_IRQ = 32 + 80,
 +    MT6580_BGF_IRQ = 32 + 154,
 +    MT6580_WLAN_IRQ = 32 + 155,
 +    GICD_IGROUPR0 = 0x080,
@@ -17007,6 +19731,7 @@ index 0000000..d1809f8
 +static uintptr_t rdma0_regs;
 +static uintptr_t mali_regs;
 +static uintptr_t btif_regs;
++static uintptr_t afe_regs;
 +static uint64_t counter_origin;
 +static boolean_t timer_clock_ready;
 +static boolean_t platform_selected;
@@ -17042,6 +19767,11 @@ index 0000000..d1809f8
 +volatile uint32_t a1260_wlan_irq_enabled = 0;
 +volatile uint32_t a1260_wlan_irq_armed = 0;
 +volatile uint32_t a1260_wlan_irq_cnt = 0;
++
++volatile uint32_t a1260_afe_irq_enabled = 0;
++volatile uint32_t a1260_afe_irq_cnt = 0;
++volatile uint32_t a1260_afe_irq_spur = 0;
++void (*a1260_afe_irq_cb)(uint32_t cur_pa, uint64_t now_tick) = NULL;
 +
 +static void mt6580_gic_config_spi_low(uint32_t spi, int enable)
 +{
@@ -17172,6 +19902,22 @@ index 0000000..d1809f8
 +    a1260_wlan_irq_enabled = 1;
 +    a1260_wlan_irq_armed = 1;
 +    mt6580_gic_config_spi_low(MT6580_WLAN_SPI, 1);
++}
++
++void a1260_mt6580_afe_irq_set(uintptr_t afe_kva, int enable)
++{
++    if (!platform_selected || !gicd || !gicc)
++        return;
++    if (!enable) {
++        mt6580_gic_config_spi_low(MT6580_AFE_SPI, 0);
++        a1260_afe_irq_enabled = 0;
++        return;
++    }
++    if (!afe_kva)
++        return;
++    afe_regs = afe_kva;
++    a1260_afe_irq_enabled = 1;
++    mt6580_gic_config_spi_low(MT6580_AFE_SPI, 1);
 +}
 +
 +void a1260_mt6580_vblank_irq_set(int enable)
@@ -17450,6 +20196,7 @@ index 0000000..d1809f8
 +            !(a1260_mali_irq_enabled &&
 +              (pending == MT6580_MALI_GP_IRQ || pending == MT6580_MALI_PP0_IRQ || pending == MT6580_MALI_PP1_IRQ)) &&
 +            !(pending == MT6580_BTIF_IRQ) &&
++            !(pending == MT6580_AFE_IRQ) &&
 +            !(pending == MT6580_BGF_IRQ) &&
 +            !(pending == MT6580_WLAN_IRQ))
 +            panic("A1260: unexpected pending IRQ %u", pending);
@@ -17463,6 +20210,30 @@ index 0000000..d1809f8
 +#endif
 +    if (id >= 1020)
 +        return;
++    if (id == MT6580_AFE_IRQ) {
++        static uint32_t afe_spur_streak = 0;
++        uint32_t st = (afe_regs && a1260_afe_irq_enabled) ? (regread32(afe_regs + 0x3a4u) & 3u) : 0u;
++        if (afe_regs && st)
++            regwrite32(afe_regs + 0x3a8u, st);
++        uint32_t cur_pa = afe_regs ? regread32(afe_regs + 0x044u) : 0u;
++        uint64_t now_tick = mach_absolute_time();
++        __asm__ volatile("dsb sy" ::: "memory");
++        regwrite32(gicc + GICC_EOIR, ack);
++        __asm__ volatile("dsb sy" ::: "memory");
++        if (st & 1u) {
++            afe_spur_streak = 0;
++            ++a1260_afe_irq_cnt;
++            if (a1260_afe_irq_cb)
++                a1260_afe_irq_cb(cur_pa, now_tick);
++        } else {
++            ++a1260_afe_irq_spur;
++            if (++afe_spur_streak >= 64u) {
++                mt6580_gic_config_spi_low(MT6580_AFE_SPI, 0);
++                a1260_afe_irq_enabled = 0;
++            }
++        }
++        return;
++    }
 +    if (id == MT6580_BTIF_IRQ) {
 +        /* Drain BTIF RX FIFO into lockless 4 KiB SPSC ring buffer (btif.c:178-189). */
 +        static uint32_t btif_spur_streak = 0;
@@ -18357,10 +21128,10 @@ index 0000000..0238018
 +}
 diff --git a/xnu/pexpert/arm/pe_mt6580_usb.c b/xnu/pexpert/arm/pe_mt6580_usb.c
 new file mode 100644
-index 0000000..70602cf
+index 0000000..676aa35
 --- /dev/null
 +++ b/xnu/pexpert/arm/pe_mt6580_usb.c
-@@ -0,0 +1,1230 @@
+@@ -0,0 +1,1250 @@
 +/*
 + * MT6580 MUSB Peripheral + USB 2.0 CDC-ACM Live Debug Serial Console for A1260.
 + *
@@ -19564,9 +22335,17 @@ index 0000000..70602cf
 +{
 +    if (g_usb_started || !PE_mt6580_selected())
 +        return;
++
++    /* Default OFF now that native Wi-Fi + OpenSSH is active, so Windows only
++     * sees clean LK fastboot / Android ADB. Pass a1260_usb=1 to re-enable
++     * the MUSB CDC-ACM debug serial console. Still soft-disconnect D+ once so
++     * the host cleanly drops LK's fastboot USB interface on boot. */
++    int enable_usb = 0;
 +    int disable = 0;
 +    if (PE_parse_boot_argn("a1260_no_usb", &disable, sizeof(disable)) && disable)
-+        return;
++        enable_usb = 0;
++    else
++        (void)PE_parse_boot_argn("a1260_usb", &enable_usb, sizeof(enable_usb));
 +
 +    vm_offset_t musb_va = ml_io_map(MT6580_MUSB_PA, 0x1000u);
 +    vm_offset_t phy_va = ml_io_map(MT6580_USBPHY_PAGE_PA, 0x1000u);
@@ -19582,6 +22361,18 @@ index 0000000..70602cf
 +    g_topckgen = (volatile uint32_t *)(uintptr_t)top_va;
 +    g_apmixed = (volatile uint32_t *)(uintptr_t)apm_va;
 +    g_usb_started = 1;
++
++    if (!enable_usb) {
++        /* Ungate USB clock briefly to cleanly clear SOFTCONN so host drops fastboot */
++        if (g_topckgen) {
++            g_topckgen[0x24u / 4u] &= ~(1u << 13);
++            __asm__ volatile("dsb sy" ::: "memory");
++        }
++        musb_w8(MUSB_POWER, (uint8_t)(musb_r8(MUSB_POWER) & ~MUSB_POWER_SOFTCONN));
++        musb_w8(MUSB_DEVCTL, (uint8_t)(musb_r8(MUSB_DEVCTL) & ~0x01u));
++        kprintf("A1260 USB: CDC-ACM disabled (pass a1260_usb=1 to enable); D+ soft-disconnected\n");
++        return;
++    }
 +
 +    thread_t th = THREAD_NULL;
 +    /* Priority 95 = MAXPRI_KERNEL so EP0 enumeration is never starved during boot */
