@@ -76,10 +76,12 @@ done
 "$CLANG" "${BASE_CFLAGS[@]}" -c "$WIFI_DIR/mt6580_wmt.c" -o "$OBJ_DIR/mt6580_wmt.o"
 "$CLANG" "${BASE_CFLAGS[@]}" -c "$WIFI_DIR/wpa2_psk.c" -o "$OBJ_DIR/wpa2_psk.o"
 "$CLANG" "${BASE_CFLAGS[@]}" -c "$WIFI_DIR/en0_net.c" -o "$OBJ_DIR/en0_net.o"
+"$CLANG" "${BASE_CFLAGS[@]}" -c "$WIFI_DIR/apple80211_xnu.c" -o "$OBJ_DIR/apple80211_xnu.o"
 "$CLANG" "${BASE_CFLAGS[@]}" -c "$WIFI_DIR/mt6580_wifid.c" -o "$OBJ_DIR/mt6580_wifid.o"
 
 "$CLANG" \
     "$OBJ_DIR/mt6580_wifid.o" \
+    "$OBJ_DIR/apple80211_xnu.o" \
     "$OBJ_DIR/mt6580_wifi_bridge.o" \
     "$OBJ_DIR/mt6580_wmt.o" \
     "$OBJ_DIR/wpa2_psk.o" \

@@ -239,3 +239,30 @@ int wifi_bridge_en0_tx_dequeue(a1260_wifi_bridge_t *b, void *buf, uint32_t cap, 
     if (out_len) *out_len = (uint32_t)sz;
     return 0;
 }
+
+int wifi_bridge_a80211_dequeue(a1260_wifi_bridge_t *b, void *buf, uint32_t cap, uint32_t timeout_ms, uint32_t *out_len)
+{
+    uint64_t in = timeout_ms;
+    size_t sz = cap;
+    kern_return_t kr = IOConnectCallMethod(b->conn, WIFI_SEL_A80211_DEQUEUE, &in, 1, NULL, 0, NULL, NULL, buf, &sz);
+    if (kr != 0) return -1;
+    if (out_len) *out_len = (uint32_t)sz;
+    return 0;
+}
+
+int wifi_bridge_a80211_reply(a1260_wifi_bridge_t *b, const void *buf, uint32_t len)
+{
+    return IOConnectCallMethod(b->conn, WIFI_SEL_A80211_REPLY, NULL, 0, buf, len, NULL, NULL, NULL, NULL) == 0 ? 0 : -1;
+}
+
+int wifi_bridge_a80211_event(a1260_wifi_bridge_t *b, uint32_t event_code, const void *payload, uint32_t payload_len)
+{
+    uint64_t in = event_code;
+    return IOConnectCallMethod(b->conn, WIFI_SEL_A80211_EVENT, &in, 1,
+                               payload, payload_len, NULL, NULL, NULL, NULL) == 0 ? 0 : -1;
+}
+
+int wifi_bridge_a80211_publish(a1260_wifi_bridge_t *b)
+{
+    return IOConnectCallMethod(b->conn, WIFI_SEL_A80211_PUBLISH, NULL, 0, NULL, 0, NULL, NULL, NULL, NULL) == 0 ? 0 : -1;
+}

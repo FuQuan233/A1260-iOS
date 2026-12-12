@@ -66,10 +66,15 @@ typedef struct {
     uint8_t  channel;
     int32_t  rssi;
     uint16_t cap;
+    uint16_t beacon_int;
+    uint8_t  is_probe_resp;
     uint8_t  has_rsn;
     uint8_t  has_wpa;
     uint8_t  rsn_ie[256];
     uint8_t  rsn_ie_len;
+    uint8_t  raw_ies[1024];
+    uint16_t raw_ies_len;
+    uint32_t seen_ms;
 } xnu_scan_bss_t;
 
 #define XNU_MAX_SCAN_BSS 64
@@ -110,6 +115,39 @@ int xnu_scan_get_entry(int idx, uint8_t bssid[6], char ssid[33],
     if (cap) *cap = e->cap;
     if (has_rsn) *has_rsn = e->has_rsn;
     if (has_wpa) *has_wpa = e->has_wpa;
+    pthread_mutex_unlock(&g_scan_lock);
+    return 0;
+}
+
+int xnu_scan_get_entry_full(int idx, uint8_t bssid[6], uint8_t ssid[32], uint8_t *ssid_len,
+                            uint8_t *ch, int32_t *rssi, uint16_t *cap, uint16_t *beacon_int,
+                            uint8_t *is_probe_resp, uint32_t *age_ms,
+                            uint8_t *raw_ies, uint16_t raw_ies_cap, uint16_t *raw_ies_len)
+{
+    pthread_mutex_lock(&g_scan_lock);
+    if (idx < 0 || idx >= g_scan_bss_cnt) {
+        pthread_mutex_unlock(&g_scan_lock);
+        return -1;
+    }
+    xnu_scan_bss_t *e = &g_scan_bss[idx];
+    if (bssid) memcpy(bssid, e->bssid, 6);
+    if (ssid) { memset(ssid, 0, 32); memcpy(ssid, e->ssid, e->ssid_len <= 32 ? e->ssid_len : 32); }
+    if (ssid_len) *ssid_len = e->ssid_len;
+    if (ch) *ch = e->channel;
+    if (rssi) *rssi = e->rssi;
+    if (cap) *cap = e->cap;
+    if (beacon_int) *beacon_int = e->beacon_int ? e->beacon_int : 100;
+    if (is_probe_resp) *is_probe_resp = e->is_probe_resp;
+    if (age_ms) {
+        uint32_t now = xnu_get_time_ms();
+        *age_ms = (now >= e->seen_ms) ? (now - e->seen_ms) : 0;
+    }
+    if (raw_ies && raw_ies_len) {
+        uint16_t n = e->raw_ies_len;
+        if (n > raw_ies_cap) n = raw_ies_cap;
+        if (n > 0) memcpy(raw_ies, e->raw_ies, n);
+        *raw_ies_len = n;
+    }
     pthread_mutex_unlock(&g_scan_lock);
     return 0;
 }
@@ -682,9 +720,11 @@ VOID kalIndicateBssInfo(IN P_GLUE_INFO_T prGlueInfo, IN PUINT_8 pucBeaconProbeRe
                         IN UINT_32 u4FrameLen, IN UINT_8 ucChannelNum, IN INT_32 i4SignalStrength)
 {
     (void)prGlueInfo;
-    /* 802.11 Beacon/ProbeResp: 24B MAC hdr (BSSID at 16..21) + 12B fixed params (cap at 34..35) + IEs */
+    /* 802.11 Beacon/ProbeResp: 24B MAC hdr (BSSID at 16..21) + 12B fixed params (bi at 32..33, cap at 34..35) + IEs */
     if (!pucBeaconProbeResp || u4FrameLen < 36) return;
     const uint8_t *bssid = pucBeaconProbeResp + 16;
+    uint8_t is_probe_resp = ((pucBeaconProbeResp[0] & 0xf0U) == 0x50U) ? 1U : 0U;
+    uint16_t beacon_int = (uint16_t)(pucBeaconProbeResp[32] | (pucBeaconProbeResp[33] << 8));
     uint16_t cap = (uint16_t)(pucBeaconProbeResp[34] | (pucBeaconProbeResp[35] << 8));
 
     char ssid[33] = {0};
@@ -730,11 +770,28 @@ VOID kalIndicateBssInfo(IN P_GLUE_INFO_T prGlueInfo, IN PUINT_8 pucBeaconProbeRe
         e->channel = ucChannelNum;
         e->rssi = i4SignalStrength;
         e->cap = cap;
+        e->beacon_int = beacon_int ? beacon_int : 100;
+        if (is_probe_resp) e->is_probe_resp = 1;
+        e->seen_ms = xnu_get_time_ms();
         e->has_rsn |= has_rsn;
         e->has_wpa |= has_wpa;
         if (rsn_ie_len) {
             memcpy(e->rsn_ie, rsn_ie, rsn_ie_len);
             e->rsn_ie_len = rsn_ie_len;
+        }
+        /* Walk valid 802.11 TLV chain so truncated/trailing bytes never confuse Apple80211Parse*IE */
+        uint32_t ie_max = u4FrameLen - 36U;
+        if (ie_max > sizeof(e->raw_ies)) ie_max = sizeof(e->raw_ies);
+        uint32_t ie_valid = 0;
+        const uint8_t *ie_base = pucBeaconProbeResp + 36;
+        while (ie_valid + 2 <= ie_max) {
+            uint8_t elen = ie_base[ie_valid + 1];
+            if (ie_valid + 2 + elen > ie_max) break;
+            ie_valid += 2 + elen;
+        }
+        if (ie_valid > 0 && (e->raw_ies_len == 0 || is_probe_resp || ie_valid >= e->raw_ies_len)) {
+            memcpy(e->raw_ies, ie_base, ie_valid);
+            e->raw_ies_len = (uint16_t)ie_valid;
         }
     }
     pthread_mutex_unlock(&g_scan_lock);
@@ -1129,7 +1186,7 @@ int xnu_wlan_send_eth(P_GLUE_INFO_T g, const uint8_t *buf, uint32_t len)
     return 0;
 }
 
-int xnu_wlan_scan_sync(P_GLUE_INFO_T g, uint32_t timeout_ms)
+int xnu_wlan_scan_sync_ssid(P_GLUE_INFO_T g, const char *ssid, uint32_t ssid_len, uint32_t timeout_ms)
 {
     if (!g || !g->u4ReadyFlag) return -1;
     xnu_scan_reset();
@@ -1138,6 +1195,10 @@ int xnu_wlan_scan_sync(P_GLUE_INFO_T g, uint32_t timeout_ms)
 
     PARAM_SCAN_REQUEST_EXT_T req;
     memset(&req, 0, sizeof(req));
+    if (ssid && ssid_len > 0 && ssid_len <= 32) {
+        req.rSsid.u4SsidLen = ssid_len;
+        memcpy(req.rSsid.aucSsid, ssid, ssid_len);
+    }
     UINT_32 set_len = 0;
     WLAN_STATUS st = kalIoctl(g, wlanoidSetBssidListScanExt, &req, sizeof(req),
                               FALSE, FALSE, TRUE, FALSE, &set_len);
@@ -1152,15 +1213,37 @@ int xnu_wlan_scan_sync(P_GLUE_INFO_T g, uint32_t timeout_ms)
     return xnu_scan_get_count();
 }
 
-int xnu_scan_find_ssid(const char *ssid, uint8_t bssid_out[6], uint8_t *ch_out,
-                       uint8_t *has_rsn_out, uint8_t *group_cipher_out)
+int xnu_wlan_scan_sync(P_GLUE_INFO_T g, uint32_t timeout_ms)
 {
+    return xnu_wlan_scan_sync_ssid(g, NULL, 0, timeout_ms);
+}
+
+int xnu_scan_find_target(const char *ssid, const uint8_t req_bssid[6],
+                         uint8_t bssid_out[6], uint8_t *ch_out,
+                         uint8_t *has_rsn_out, uint8_t *group_cipher_out, int32_t *rssi_out)
+{
+    int have_bssid = 0;
+    if (req_bssid) {
+        for (int k = 0; k < 6; ++k) if (req_bssid[k] != 0) { have_bssid = 1; break; }
+    }
     pthread_mutex_lock(&g_scan_lock);
     int best = -1;
     for (int i = 0; i < g_scan_bss_cnt; ++i) {
-        if (strcmp(g_scan_bss[i].ssid, ssid) == 0) {
+        if (have_bssid && memcmp(g_scan_bss[i].bssid, req_bssid, 6) == 0) {
+            best = i;
+            break;
+        }
+        if (!have_bssid && ssid && strcmp(g_scan_bss[i].ssid, ssid) == 0) {
             if (best < 0 || g_scan_bss[i].rssi > g_scan_bss[best].rssi)
                 best = i;
+        }
+    }
+    if (best < 0 && have_bssid && ssid && ssid[0]) {
+        for (int i = 0; i < g_scan_bss_cnt; ++i) {
+            if (strcmp(g_scan_bss[i].ssid, ssid) == 0) {
+                if (best < 0 || g_scan_bss[i].rssi > g_scan_bss[best].rssi)
+                    best = i;
+            }
         }
     }
     if (best < 0) {
@@ -1171,15 +1254,46 @@ int xnu_scan_find_ssid(const char *ssid, uint8_t bssid_out[6], uint8_t *ch_out,
     if (bssid_out) memcpy(bssid_out, e->bssid, 6);
     if (ch_out) *ch_out = e->channel;
     if (has_rsn_out) *has_rsn_out = e->has_rsn;
+    if (rssi_out) *rssi_out = e->rssi;
     if (group_cipher_out) {
-        /* RSN IE layout: [0]=0x30 [1]=len [2..3]=ver(1) [4..6]=00:0f:ac [7]=group_cipher_type */
         if (e->rsn_ie_len >= 8 && e->rsn_ie[0] == 0x30)
             *group_cipher_out = e->rsn_ie[7];
         else
-            *group_cipher_out = 4; /* CCMP default */
+            *group_cipher_out = 4;
     }
     pthread_mutex_unlock(&g_scan_lock);
     return 0;
+}
+
+int xnu_scan_find_ssid(const char *ssid, uint8_t bssid_out[6], uint8_t *ch_out,
+                       uint8_t *has_rsn_out, uint8_t *group_cipher_out)
+{
+    return xnu_scan_find_target(ssid, NULL, bssid_out, ch_out, has_rsn_out, group_cipher_out, NULL);
+}
+
+int xnu_wlan_disconnect(P_GLUE_INFO_T g)
+{
+    if (!g || !g->prAdapter) return -1;
+    UINT_32 u4BufLen = 0;
+    WLAN_STATUS st = kalIoctl(g, wlanoidSetDisassociate, NULL, 0,
+                              FALSE, FALSE, TRUE, FALSE, &u4BufLen);
+    g->media_connected = 0;
+    g->eParamMediaStateIndicated = PARAM_MEDIA_STATE_DISCONNECTED;
+    return (st == WLAN_STATUS_SUCCESS || st == WLAN_STATUS_PENDING) ? 0 : -1;
+}
+
+int32_t xnu_wlan_get_rssi(P_GLUE_INFO_T g)
+{
+    if (!g || !g->prAdapter || !g->media_connected) return -95;
+    PARAM_RSSI rssi = 0;
+    UINT_32 qlen = 0;
+    WLAN_STATUS st = kalIoctl(g, wlanoidQueryRssi, &rssi, sizeof(rssi),
+                              TRUE, TRUE, TRUE, FALSE, &qlen);
+    if (st == WLAN_STATUS_SUCCESS && rssi < 0 && rssi > -110)
+        return (int32_t)rssi;
+    if (g->i4RssiCache < 0 && g->i4RssiCache > -110)
+        return (int32_t)g->i4RssiCache;
+    return -50;
 }
 
 void xnu_wlan_get_mac(P_GLUE_INFO_T g, uint8_t mac_out[6])

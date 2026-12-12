@@ -16,7 +16,22 @@ enum {
     WIFI_SEL_EN0_CTRL       = 7,
     WIFI_SEL_EN0_RX         = 8,
     WIFI_SEL_EN0_TX_DEQUEUE = 9,
+    WIFI_SEL_A80211_DEQUEUE = 10,
+    WIFI_SEL_A80211_REPLY   = 11,
+    WIFI_SEL_A80211_EVENT   = 12,
+    WIFI_SEL_A80211_PUBLISH = 13,
 };
+
+typedef struct a1260_a80211_msg_hdr {
+    uint32_t seq;
+    uint32_t is_set;
+    int32_t  req_type;
+    int32_t  req_val;
+    uint32_t req_len;
+    int32_t  err;
+} a1260_a80211_msg_hdr_t;
+
+#define A1260_A80211_MAX_DATA 3584U
 
 enum {
     PALDO_VCN18      = 0,
@@ -74,6 +89,10 @@ int  wifi_bridge_en0_set_mac(a1260_wifi_bridge_t *b, const uint8_t mac[6]);
 int  wifi_bridge_en0_set_link(a1260_wifi_bridge_t *b, int up);
 int  wifi_bridge_en0_rx(a1260_wifi_bridge_t *b, const void *buf, uint32_t len);
 int  wifi_bridge_en0_tx_dequeue(a1260_wifi_bridge_t *b, void *buf, uint32_t cap, uint32_t timeout_ms, uint32_t *out_len);
+int  wifi_bridge_a80211_dequeue(a1260_wifi_bridge_t *b, void *buf, uint32_t cap, uint32_t timeout_ms, uint32_t *out_len);
+int  wifi_bridge_a80211_reply(a1260_wifi_bridge_t *b, const void *buf, uint32_t len);
+int  wifi_bridge_a80211_event(a1260_wifi_bridge_t *b, uint32_t event_code, const void *payload, uint32_t payload_len);
+int  wifi_bridge_a80211_publish(a1260_wifi_bridge_t *b);
 
 /* WMT/STP CONNSYS bring-up (mt6580_wmt.c) */
 int  mt6580_wmt_bringup_wifi(a1260_wifi_bridge_t *b, const char *fw_dir);

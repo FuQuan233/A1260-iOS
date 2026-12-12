@@ -1285,6 +1285,123 @@ static void mali_detile_bgra32_neon(uint8_t *dst_base, const uint8_t *src_base,
 }
 #endif
 
+/* Hardware Mali-400 MP2 bilinear downscale (640x1072 -> 480x800) directly into
+ * MT6580 physical OVL0 ping-pong buffers (0xbf400000 / 0xbf600000 via special
+ * surface IDs 0x7fff0000 / 0x7fff0001). Zero CPU pixel touch, zero CPU cache flush! */
+static struct pipe_screen   *g_ovl_screen = NULL;
+static struct pipe_resource *g_ovl_res[2] = { NULL, NULL };
+static int                   g_ovl_ready  = 0; /* 0=uninit, 1=ok, -1=unavailable */
+static uint32_t              g_ovl_pp_idx = 0;
+
+static int is_backboardd_proc(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *pn = getprogname();
+        cached = (pn && strcmp(pn, "backboardd") == 0) ? 1 : 0;
+    }
+    return cached;
+}
+
+static int mali_hw_blit_to_ovl(struct pipe_context *pipe,
+                               struct pipe_resource *src_pt,
+                               uint32_t orig_sid)
+{
+    if (!pipe || !pipe->blit || !pipe->screen || !src_pt || g_drm_fd < 0)
+        return -1;
+    struct pipe_screen *screen = pipe->screen;
+    if (g_ovl_ready < 0)
+        return -1;
+    if (g_ovl_ready == 0 || g_ovl_screen != screen) {
+        for (int i = 0; i < 2; ++i) {
+            if (g_ovl_res[i]) {
+                pipe_resource_reference(&g_ovl_res[i], NULL);
+            }
+        }
+        g_ovl_screen = screen;
+        int ok = 1;
+        for (int i = 0; i < 2; ++i) {
+            uint32_t ext_h = 0, ext_va = 0, ew = 0, eh = 0, erow = 0, esz = 0;
+            if (xnu_drm_map_iosurface(g_drm_fd, 0x7fff0000U | (uint32_t)i,
+                                      &ext_h, &ext_va, &ew, &eh, &erow, &esz) != 0 ||
+                ext_h == 0 || ew != 480U || eh != 800U || erow != 2048U) {
+                ok = 0;
+                break;
+            }
+            struct pipe_resource tmpl;
+            memset(&tmpl, 0, sizeof(tmpl));
+            tmpl.target     = PIPE_TEXTURE_2D;
+            tmpl.format     = PIPE_FORMAT_B8G8R8A8_UNORM;
+            tmpl.width0     = 480;
+            tmpl.height0    = 800;
+            tmpl.depth0     = 1;
+            tmpl.array_size = 1;
+            tmpl.bind       = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+            struct pipe_resource *dst = screen->resource_create(screen, &tmpl);
+            struct winsys_handle wh;
+            memset(&wh, 0, sizeof(wh));
+            wh.type   = WINSYS_HANDLE_TYPE_SHARED;
+            wh.handle = ext_h;
+            struct lima_bo *imp = dst ? lima_bo_import(lima_screen(screen), &wh) : NULL;
+            struct drm_gem_close cl = { .handle = ext_h };
+            drmIoctl(g_drm_fd, DRM_IOCTL_GEM_CLOSE, &cl);
+            if (!dst || !imp) {
+                if (dst) pipe_resource_reference(&dst, NULL);
+                ok = 0;
+                break;
+            }
+            struct lima_resource *lr = lima_resource(dst);
+            if (lr->bo) lima_bo_unreference(lr->bo);
+            lr->bo = imp;
+            lr->tiled = false;
+            lr->levels[0].stride = 2048U;
+            lr->levels[0].offset = 0;
+            g_ovl_res[i] = dst;
+        }
+        if (!ok) {
+            for (int i = 0; i < 2; ++i) {
+                if (g_ovl_res[i]) pipe_resource_reference(&g_ovl_res[i], NULL);
+            }
+            g_ovl_ready = -1;
+            return -1;
+        }
+        g_ovl_ready = 1;
+        mali_diag_log("hw_ovl_blit initialized: 640x1072 -> 480x800 Mali-400 bilinear ping-pong");
+    }
+
+    uint32_t next_idx = g_ovl_pp_idx ^ 1U;
+    struct pipe_blit_info bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.src.resource   = src_pt;
+    bi.src.level      = 0;
+    bi.src.format     = src_pt->format;
+    bi.src.box.width  = (int)src_pt->width0;
+    bi.src.box.height = (int)src_pt->height0;
+    bi.src.box.depth  = 1;
+    bi.dst.resource   = g_ovl_res[next_idx];
+    bi.dst.level      = 0;
+    bi.dst.format     = PIPE_FORMAT_B8G8R8A8_UNORM;
+    bi.dst.box.width  = 480;
+    bi.dst.box.height = 800;
+    bi.dst.box.depth  = 1;
+    bi.mask           = PIPE_MASK_RGBA;
+    bi.filter         = PIPE_TEX_FILTER_LINEAR;
+
+    pipe->blit(pipe, &bi);
+
+    struct pipe_fence_handle *fence = NULL;
+    pipe->flush(pipe, &fence, 0);
+    if (fence) {
+        screen->fence_finish(screen, NULL, fence, OS_TIMEOUT_INFINITE);
+        screen->fence_reference(screen, &fence, NULL);
+    }
+
+    g_ovl_pp_idx = next_idx;
+    if (xnu_drm_present_iosurface(g_drm_fd, 0x7f000000U | (next_idx << 20) | (orig_sid & 0xfffffU)) != 0)
+        return -1;
+    return 0;
+}
+
 static void download_pipe_res_to_iosurface(struct pipe_context *pipe,
                                            struct pipe_resource *pt,
                                            struct MaliIOSurfaceObj *obj)
@@ -1298,6 +1415,15 @@ static void download_pipe_res_to_iosurface(struct pipe_context *pipe,
     int src_is_rgba = (pt->format == PIPE_FORMAT_R8G8B8A8_UNORM ||
                        pt->format == PIPE_FORMAT_R8G8B8X8_UNORM);
     int flip_y = (obj->flags & 1U) ? 1 : 0;
+
+    /* Hardware Mali-400 bilinear downscale path for backboardd 640x1072 -> 480x800 OVL0 */
+    if (is_backboardd_proc() && !is_565 && !src_is_rgba && !flip_y && w == 640U && h == 1072U) {
+        if (mali_hw_blit_to_ovl(pipe, pt, obj->surface_id) == 0) {
+            if (IOSurfaceLock(obj->surface_ref, 0, NULL) == 0)
+                IOSurfaceUnlock(obj->surface_ref, 0, NULL);
+            return;
+        }
+    }
 
     /* Zero-copy path: Mali PP already wrote linear BGRA8888 straight into IOSurface DRAM
      * and kernel postMask invalidated CPU cache; just bump IOSurface seed! */
@@ -1561,10 +1687,12 @@ void mali_mesa_load_texture_iosurface(void *mesa_ctx_or_null, void *gfx_tex)
     } else if (!is_rbo && gl_id) {
         if (tbl->TexImage2D) {
             int is_565 = (pixfmt == 0x4c353635U);
-            /* For full-screen 480x800 BGRA8888 scanout IOSurfaces, map the IOSurface's own
+            /* For native 480x800 BGRA8888 scanout IOSurfaces, map the IOSurface's own
              * physical pages directly into Mali MMU (true zero-copy PP -> IOSurface!).
-             * Falls back cleanly to linear BO + memcpy if mapping fails. */
-            if (!is_565 && w == 480 && h == 800 && m->st->ctx && m->st->pipe) {
+             * For 640x1072 virtual Retina surfaces, render into a fast tiled Mali BO and
+             * hardware-bilinear-blit directly into physical 480x800 OVL0 in mali_hw_blit_to_ovl(). */
+            int is_scanout_sz = (w == 480 && h == 800 && (row == 1920U || row == 2048U));
+            if (!is_565 && is_scanout_sz && m->st->ctx && m->st->pipe) {
                 tbl->TexImage2D(GL_TEXTURE_2D, 0, GL_BGRA_EXT, (GLsizei)w, (GLsizei)h, 0,
                                 GL_BGRA_EXT, GL_UNSIGNED_BYTE, NULL);
                 struct gl_texture_object *texObj = _mesa_lookup_texture(m->st->ctx, gl_id);
@@ -1572,7 +1700,7 @@ void mali_mesa_load_texture_iosurface(void *mesa_ctx_or_null, void *gfx_tex)
                 struct pipe_resource *pt2 = (texObj && texObj->Image[0][0]) ? texObj->Image[0][0]->pt : NULL;
 
                 uint32_t ext_h = 0, ext_va = 0, ew = 0, eh = 0, erow = 0, esz = 0;
-                if ((row == 1920U || row == 2048U) && (row & 7U) == 0 &&
+                if ((row & 7U) == 0 &&
                     xnu_drm_map_iosurface(g_drm_fd, surface_id, &ext_h, &ext_va, &ew, &eh, &erow, &esz) == 0 &&
                     ext_h != 0 && erow == row) {
                     struct winsys_handle wh;
@@ -1736,10 +1864,22 @@ static void sync_dirty_iosurfaces(struct MaliMesaContext *m, struct _glapi_table
 
     if (count == 0) return;
 
-    /* Ensure all Mali-400 MP2 GP+PP work has completed before reading back */
+    /* Ensure all Mali-400 MP2 GP+PP work has completed before CPU readback.
+     * Skip the redundant pre-blit Finish() when all dirty targets take the
+     * GPU-to-GPU mali_hw_blit_to_ovl() path (which flushes & waits once). */
+    int need_cpu_finish = 0;
+    int bb = is_backboardd_proc();
+    for (int i = 0; i < count; ++i) {
+        int is_565 = (snap[i].pixel_format == 0x4c353635U);
+        int flip_y = (snap[i].flags & 1U) ? 1 : 0;
+        if (!(bb && !is_565 && !flip_y && snap[i].width == 640U && snap[i].height == 1072U && g_ovl_ready >= 0)) {
+            need_cpu_finish = 1;
+            break;
+        }
+    }
     int prof = mali_fps_on();
     double tf0 = prof ? mali_now_ms() : 0.0;
-    if (tbl && tbl->Finish)
+    if (need_cpu_finish && tbl && tbl->Finish)
         tbl->Finish();
     double tf1 = prof ? mali_now_ms() : 0.0;
     if (prof) g_prof_finish_ms += (tf1 - tf0);

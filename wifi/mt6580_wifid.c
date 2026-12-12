@@ -9,6 +9,7 @@
 #include "mt6580_wifi_bridge.h"
 #include "wpa2_psk.h"
 #include "en0_net.h"
+#include "apple80211_xnu.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -301,12 +302,15 @@ int main(int argc, char **argv)
     const char *static_ip = NULL, *static_mask = NULL, *static_gw = NULL;
     char cfg_ssid[128] = {0}, cfg_pass[128] = {0};
     int do_scan = 0;
+    int ios_driver = 0;
     int httpd_port = 0;
     int daemonize = 0;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--scan") == 0) {
             do_scan = 1;
+        } else if (strcmp(argv[i], "--ios-driver") == 0) {
+            ios_driver = 1;
         } else if (strcmp(argv[i], "--fw-dir") == 0 && i + 1 < argc) {
             fw_dir = argv[++i];
         } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
@@ -344,7 +348,7 @@ int main(int argc, char **argv)
         }
         fclose(fp);
     }
-    if (!ssid && !do_scan) do_scan = 1;
+    if (!ssid && !do_scan && !ios_driver) do_scan = 1;
 
     if (daemonize) {
         /* Gracefully terminate any previous mt6580_wifid instance */
@@ -427,6 +431,46 @@ int main(int argc, char **argv)
                    i + 1, bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5],
                    ch, (int)rssi, sec, ap_ssid[0] ? ap_ssid : "<hidden>");
         }
+    }
+
+    if (ios_driver) {
+        uint8_t sta_mac[6] = {0};
+        xnu_wlan_get_mac(d.glue, sta_mac);
+        wifi_bridge_en0_set_mac(&b, sta_mac);
+
+        pthread_t eapol_tid = 0, tx_tid = 0, http_tid = 0;
+        pthread_create(&eapol_tid, NULL, eapol_thread, &d);
+        pthread_create(&tx_tid, NULL, en0_tx_thread, &d);
+        if (httpd_port > 0) {
+            pthread_create(&http_tid, NULL, httpd_thread, &httpd_port);
+        }
+
+        apple80211_xnu_cfg_t acfg;
+        memset(&acfg, 0, sizeof(acfg));
+        acfg.bridge          = &b;
+        acfg.glue            = d.glue;
+        acfg.stop_flag       = &g_stop;
+        acfg.use_wpa2_ptr    = &d.use_wpa2;
+        acfg.wpa2_ptr        = &d.wpa2;
+        acfg.wlan_tx_cb      = cb_wlan_tx;
+        acfg.wpa2_set_key_cb = cb_wpa2_set_key;
+        acfg.cb_ctx          = &d;
+        acfg.rx_frames_ptr   = &d.rx_frames;
+        acfg.tx_frames_ptr   = &d.tx_frames;
+
+        printf("mt6580_wifid: entering native iOS 6.1.3 Apple80211 driver mode...\n");
+        apple80211_xnu_run(&acfg);
+
+        printf("mt6580_wifid: shutting down iOS driver (rx=%llu tx=%llu)...\n",
+               (unsigned long long)d.rx_frames, (unsigned long long)d.tx_frames);
+        wifi_bridge_en0_set_link(&b, 0);
+        if (http_tid) pthread_join(http_tid, NULL);
+        pthread_join(tx_tid, NULL);
+        pthread_join(eapol_tid, NULL);
+        xnu_wlan_stop(d.glue);
+        mt6580_wmt_shutdown_wifi(&b);
+        wifi_bridge_close(&b);
+        return 0;
     }
 
     if (!ssid) {

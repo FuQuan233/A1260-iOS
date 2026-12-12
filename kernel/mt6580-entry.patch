@@ -37,6 +37,22 @@ index 118244c..ad901ea 100644
  bsd/net/if_utun_crypto.c		optional networking
  bsd/net/if_utun_crypto_ipsec.c		optional networking
  bsd/net/if_pflog.c			optional pflog
+diff --git a/xnu/bsd/conf/param.c b/xnu/bsd/conf/param.c
+index ca30db4..ab998f0 100644
+--- a/xnu/bsd/conf/param.c
++++ b/xnu/bsd/conf/param.c
+@@ -84,7 +84,11 @@
+ 
+ struct	timezone tz = { TIMEZONE, PST };
+ 
++#ifdef A1260_ENTRY_CHECK
++#define	NPROC 256
++#else
+ #define	NPROC (20 + 16 * MAXUSERS)
++#endif
+ #define HNPROC 2500	/* based on thread_max */
+ int	maxproc = NPROC;
+ int	maxprocperuid = NPROC/2;
 diff --git a/xnu/bsd/dev/arm/unix_signals.c b/xnu/bsd/dev/arm/unix_signals.c
 index 7c74a98..50c2504 100644
 --- a/xnu/bsd/dev/arm/unix_signals.c
@@ -1974,10 +1990,10 @@ index 0c27a22..d5e8f96 100644
  {
 diff --git a/xnu/bsd/net/if_a1260en.c b/xnu/bsd/net/if_a1260en.c
 new file mode 100644
-index 0000000..7cd904a
+index 0000000..f9a3118
 --- /dev/null
 +++ b/xnu/bsd/net/if_a1260en.c
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,575 @@
 +/*
 + * Native BSD en0 Ethernet interface for A1260 MT6580 Wi-Fi bridge.
 + *
@@ -1995,6 +2011,7 @@ index 0000000..7cd904a
 +#include <sys/socket.h>
 +#include <sys/sockio.h>
 +#include <sys/kpi_mbuf.h>
++#include <sys/kern_event.h>
 +
 +#include <kern/locks.h>
 +#include <kern/sched_prim.h>
@@ -2010,11 +2027,34 @@ index 0000000..7cd904a
 +#include <net/kpi_protocol.h>
 +#include <net/ether_if_module.h>
 +#include <net/dlil.h>
++#include <net/bpf.h>
 +
 +extern boolean_t PE_mt6580_selected(void);
 +
 +#define A1260_EN0_TX_SLOTS   64U
 +#define A1260_EN0_MAX_FRAME  1600U
++
++#define SIOCSA80211          0x802069c8UL
++#define SIOCGA80211          0xc02069c9UL
++#define A1260_A80211_MAX_DATA 3584U
++#define APPLE80211_IOC_SCAN_RESULT 11
++
++struct a1260_apple80211req {
++    char     req_if_name[16];
++    int32_t  req_type;
++    int32_t  req_val;
++    uint32_t req_len;
++    uint32_t req_data; /* user_addr_t (32-bit ARMv7) */
++};
++
++struct a1260_a80211_msg_hdr {
++    uint32_t seq;
++    uint32_t is_set;
++    int32_t  req_type;
++    int32_t  req_val;
++    uint32_t req_len;
++    int32_t  err;
++};
 +
 +struct a1260_en0_tx_slot {
 +    uint16_t len;
@@ -2024,17 +2064,33 @@ index 0000000..7cd904a
 +static ifnet_t a1260_en0_ifp = NULL;
 +static lck_grp_t *a1260_en0_lck_grp = NULL;
 +static lck_mtx_t *a1260_en0_lock = NULL;
++static lck_mtx_t *a1260_a80211_call_lock = NULL;
++static lck_mtx_t *a1260_a80211_lock = NULL;
 +static struct a1260_en0_tx_slot *a1260_en0_tx_ring = NULL;
 +static volatile uint32_t a1260_en0_tx_head = 0;
 +static volatile uint32_t a1260_en0_tx_tail = 0;
 +static volatile uint32_t a1260_en0_link_up = 0;
 +static uint8_t a1260_en0_mac[ETHER_ADDR_LEN] = { 0x02, 0x65, 0x80, 0xa1, 0x26, 0x00 };
 +
++/* Synchronous SIOCGA80211 / SIOCSA80211 kernel <-> userspace bridge state */
++static volatile uint32_t a1260_a80211_daemon_up = 0;
++static volatile uint32_t a1260_a80211_seq = 0;
++static volatile uint32_t a1260_a80211_req_pending = 0;
++static volatile uint32_t a1260_a80211_rep_ready = 0;
++static struct a1260_a80211_msg_hdr a1260_a80211_req_hdr;
++static struct a1260_a80211_msg_hdr a1260_a80211_rep_hdr;
++static uint8_t *a1260_a80211_req_buf = NULL;
++static uint32_t a1260_a80211_req_buf_len = 0;
++static uint8_t *a1260_a80211_rep_buf = NULL;
++static uint32_t a1260_a80211_rep_buf_len = 0;
++
 +volatile uint32_t a1260_en0_ready = 0;
 +volatile uint32_t a1260_en0_tx_pkts = 0;
 +volatile uint32_t a1260_en0_tx_drops = 0;
 +volatile uint32_t a1260_en0_rx_pkts = 0;
 +volatile uint32_t a1260_en0_rx_drops = 0;
++volatile uint32_t a1260_a80211_ioctls = 0;
++volatile uint32_t a1260_a80211_events = 0;
 +
 +static const uint8_t a1260_en0_bcast[ETHER_ADDR_LEN] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 +
@@ -2047,6 +2103,8 @@ index 0000000..7cd904a
 +        mbuf_freem(m);
 +        return (0);
 +    }
++
++    bpf_tap_out(ifp, DLT_EN10MB, m, NULL, 0);
 +
 +    lck_mtx_lock(a1260_en0_lock);
 +    uint32_t next = (a1260_en0_tx_head + 1U) & (A1260_EN0_TX_SLOTS - 1U);
@@ -2097,12 +2155,124 @@ index 0000000..7cd904a
 +    case SIOCGIFMEDIA: {
 +        struct ifmediareq *ifmr = (struct ifmediareq *)data;
 +        if (!ifmr) return (EINVAL);
-+        ifmr->ifm_current = IFM_ETHER | IFM_100_TX | IFM_FDX;
-+        ifmr->ifm_active  = IFM_ETHER | IFM_100_TX | IFM_FDX;
++        ifmr->ifm_current = IFM_IEEE80211;
++        ifmr->ifm_active  = IFM_IEEE80211;
 +        ifmr->ifm_mask    = 0;
 +        ifmr->ifm_status  = IFM_AVALID | (a1260_en0_link_up ? IFM_ACTIVE : 0);
 +        ifmr->ifm_count   = 0;
 +        return (0);
++    }
++    case SIOCGA80211:
++    case SIOCSA80211: {
++        struct a1260_apple80211req *req = (struct a1260_apple80211req *)data;
++        if (!req || !a1260_a80211_call_lock || !a1260_a80211_lock ||
++            !a1260_a80211_req_buf || !a1260_a80211_rep_buf)
++            return (EOPNOTSUPP);
++        if (!a1260_a80211_daemon_up)
++            return (EOPNOTSUPP);
++
++        uint32_t is_set = (cmd == SIOCSA80211) ? 1U : 0U;
++        uint32_t caller_len = req->req_len;
++        uint32_t user_ptr = req->req_data;
++        if (caller_len > A1260_A80211_MAX_DATA && user_ptr != 0) {
++            /* e.g. 32 KiB BGSCAN_CACHE_RESULTS not supported */
++            return (EOPNOTSUPP);
++        }
++
++        lck_mtx_lock(a1260_a80211_call_lock);
++        if (!a1260_a80211_daemon_up) {
++            lck_mtx_unlock(a1260_a80211_call_lock);
++            return (EOPNOTSUPP);
++        }
++
++        uint32_t copy_in_len = 0;
++        if (user_ptr != 0 && caller_len > 0) {
++            copy_in_len = caller_len;
++            if (copy_in_len > A1260_A80211_MAX_DATA)
++                copy_in_len = A1260_A80211_MAX_DATA;
++            int cerr = copyin((user_addr_t)user_ptr, a1260_a80211_req_buf, copy_in_len);
++            if (cerr != 0) {
++                lck_mtx_unlock(a1260_a80211_call_lock);
++                return (cerr);
++            }
++        }
++
++        uint16_t scan_ie_cap = 0;
++        uint32_t scan_ie_uptr = 0;
++        if (!is_set && req->req_type == APPLE80211_IOC_SCAN_RESULT && copy_in_len >= 0x8cU) {
++            bcopy(a1260_a80211_req_buf + 0x86, &scan_ie_cap, sizeof(scan_ie_cap));
++            bcopy(a1260_a80211_req_buf + 0x88, &scan_ie_uptr, sizeof(scan_ie_uptr));
++        }
++
++        lck_mtx_lock(a1260_a80211_lock);
++        uint32_t my_seq = ++a1260_a80211_seq;
++        a1260_a80211_req_hdr.seq      = my_seq;
++        a1260_a80211_req_hdr.is_set   = is_set;
++        a1260_a80211_req_hdr.req_type = req->req_type;
++        a1260_a80211_req_hdr.req_val  = req->req_val;
++        a1260_a80211_req_hdr.req_len  = caller_len;
++        a1260_a80211_req_hdr.err      = 0;
++        a1260_a80211_req_buf_len      = copy_in_len;
++        a1260_a80211_rep_ready        = 0;
++        a1260_a80211_req_pending      = 1;
++        ++a1260_a80211_ioctls;
++        thread_wakeup((event_t)&a1260_a80211_req_pending);
++
++        /* Wait up to 10s for userspace daemon reply */
++        assert_wait_timeout((event_t)&a1260_a80211_rep_ready, THREAD_ABORTSAFE,
++                            10000U, 1000 * NSEC_PER_USEC);
++        if (a1260_a80211_rep_ready || !a1260_a80211_daemon_up) {
++            clear_wait(current_thread(), THREAD_AWAKENED);
++        } else {
++            lck_mtx_unlock(a1260_a80211_lock);
++            thread_block(THREAD_CONTINUE_NULL);
++            lck_mtx_lock(a1260_a80211_lock);
++        }
++
++        int got_rep = (a1260_a80211_rep_ready && a1260_a80211_rep_hdr.seq == my_seq);
++        struct a1260_a80211_msg_hdr rep = a1260_a80211_rep_hdr;
++        uint32_t rep_len = a1260_a80211_rep_buf_len;
++        a1260_a80211_req_pending = 0;
++        a1260_a80211_rep_ready = 0;
++        lck_mtx_unlock(a1260_a80211_lock);
++
++        if (!got_rep) {
++            lck_mtx_unlock(a1260_a80211_call_lock);
++            return (ETIMEDOUT);
++        }
++
++        int out_err = rep.err;
++        if (out_err == 0 && !is_set) {
++            req->req_val = rep.req_val;
++            req->req_len = rep.req_len;
++            if (req->req_type == APPLE80211_IOC_SCAN_RESULT &&
++                user_ptr != 0 && caller_len >= 0x8cU && rep_len >= 0x8cU) {
++                uint16_t actual_ie_len = 0;
++                bcopy(a1260_a80211_rep_buf + 0x86, &actual_ie_len, sizeof(actual_ie_len));
++                uint32_t avail_ie = (rep_len > 0x8cU) ? (rep_len - 0x8cU) : 0U;
++                if (actual_ie_len > avail_ie) actual_ie_len = (uint16_t)avail_ie;
++                if (actual_ie_len > scan_ie_cap) actual_ie_len = scan_ie_cap;
++                if (scan_ie_uptr != 0 && actual_ie_len > 0) {
++                    int cerr = copyout(a1260_a80211_rep_buf + 0x8c,
++                                       (user_addr_t)scan_ie_uptr, actual_ie_len);
++                    if (cerr != 0) out_err = cerr;
++                } else {
++                    actual_ie_len = 0;
++                }
++                bcopy(&actual_ie_len, a1260_a80211_rep_buf + 0x86, sizeof(actual_ie_len));
++                bcopy(&scan_ie_uptr, a1260_a80211_rep_buf + 0x88, sizeof(scan_ie_uptr));
++                if (out_err == 0) {
++                    out_err = copyout(a1260_a80211_rep_buf, (user_addr_t)user_ptr, 0x8cU);
++                }
++            } else if (user_ptr != 0 && rep_len > 0) {
++                uint32_t n = rep_len;
++                if (n > caller_len) n = caller_len;
++                out_err = copyout(a1260_a80211_rep_buf, (user_addr_t)user_ptr, n);
++            }
++        }
++
++        lck_mtx_unlock(a1260_a80211_call_lock);
++        return (out_err);
 +    }
 +    case SIOCADDMULTI:
 +    case SIOCDELMULTI:
@@ -2174,6 +2344,8 @@ index 0000000..7cd904a
 +    mbuf_setdata(m, (char *)mdata + ETHER_HDR_LEN, len - ETHER_HDR_LEN);
 +    mbuf_pkthdr_setrcvif(m, a1260_en0_ifp);
 +
++    bpf_tap_in(a1260_en0_ifp, DLT_EN10MB, m, mdata, ETHER_HDR_LEN);
++
 +    errno_t err = ifnet_input(a1260_en0_ifp, m, NULL);
 +    if (err != 0) {
 +        ++a1260_en0_rx_drops;
@@ -2225,6 +2397,105 @@ index 0000000..7cd904a
 +}
 +
 +void
++a1260_a80211_set_daemon_active(int active)
++{
++    if (!a1260_a80211_lock) return;
++    lck_mtx_lock(a1260_a80211_lock);
++    a1260_a80211_daemon_up = active ? 1U : 0U;
++    if (!active) {
++        a1260_a80211_req_pending = 0;
++        thread_wakeup((event_t)&a1260_a80211_rep_ready);
++    }
++    lck_mtx_unlock(a1260_a80211_lock);
++}
++
++int
++a1260_a80211_dequeue(uint32_t timeoutMs, uint8_t *outBuf, uint32_t maxLen, uint32_t *outLen)
++{
++    if (outLen) *outLen = 0;
++    if (!a1260_a80211_lock || !a1260_a80211_req_buf || !outBuf ||
++        maxLen < sizeof(struct a1260_a80211_msg_hdr))
++        return (-1);
++
++    lck_mtx_lock(a1260_a80211_lock);
++    a1260_a80211_daemon_up = 1U;
++    if (!a1260_a80211_req_pending && timeoutMs > 0) {
++        if (timeoutMs > 5000U) timeoutMs = 5000U;
++        assert_wait_timeout((event_t)&a1260_a80211_req_pending, THREAD_ABORTSAFE,
++                            timeoutMs, 1000 * NSEC_PER_USEC);
++        if (a1260_a80211_req_pending) {
++            clear_wait(current_thread(), THREAD_AWAKENED);
++        } else {
++            lck_mtx_unlock(a1260_a80211_lock);
++            thread_block(THREAD_CONTINUE_NULL);
++            lck_mtx_lock(a1260_a80211_lock);
++        }
++    }
++    if (!a1260_a80211_req_pending) {
++        lck_mtx_unlock(a1260_a80211_lock);
++        return (0);
++    }
++    uint32_t hdr_sz = (uint32_t)sizeof(struct a1260_a80211_msg_hdr);
++    uint32_t data_sz = a1260_a80211_req_buf_len;
++    if (hdr_sz + data_sz > maxLen)
++        data_sz = maxLen - hdr_sz;
++    bcopy(&a1260_a80211_req_hdr, outBuf, hdr_sz);
++    if (data_sz > 0)
++        bcopy(a1260_a80211_req_buf, outBuf + hdr_sz, data_sz);
++    a1260_a80211_req_pending = 0;
++    lck_mtx_unlock(a1260_a80211_lock);
++    if (outLen) *outLen = hdr_sz + data_sz;
++    return (1);
++}
++
++int
++a1260_a80211_reply(const uint8_t *inBuf, uint32_t inLen)
++{
++    if (!a1260_a80211_lock || !a1260_a80211_rep_buf || !inBuf ||
++        inLen < sizeof(struct a1260_a80211_msg_hdr))
++        return (-1);
++
++    uint32_t hdr_sz = (uint32_t)sizeof(struct a1260_a80211_msg_hdr);
++    uint32_t data_sz = inLen - hdr_sz;
++    if (data_sz > A1260_A80211_MAX_DATA)
++        data_sz = A1260_A80211_MAX_DATA;
++
++    lck_mtx_lock(a1260_a80211_lock);
++    bcopy(inBuf, &a1260_a80211_rep_hdr, hdr_sz);
++    if (data_sz > 0)
++        bcopy(inBuf + hdr_sz, a1260_a80211_rep_buf, data_sz);
++    a1260_a80211_rep_buf_len = data_sz;
++    a1260_a80211_rep_ready = 1U;
++    thread_wakeup((event_t)&a1260_a80211_rep_ready);
++    lck_mtx_unlock(a1260_a80211_lock);
++    return (0);
++}
++
++int
++a1260_a80211_post_event(uint32_t event_code, const uint8_t *payload, uint32_t payload_len)
++{
++    struct kev_msg ev;
++    char ifname[16];
++    bzero(&ev, sizeof(ev));
++    bzero(ifname, sizeof(ifname));
++    strlcpy(ifname, "en0", sizeof(ifname));
++
++    ev.vendor_code  = KEV_VENDOR_APPLE;
++    ev.kev_class    = KEV_IEEE80211_CLASS;
++    ev.kev_subclass = 1; /* KEV_APPLE80211_EVENT_SUBCLASS */
++    ev.event_code   = event_code;
++    ev.dv[0].data_ptr    = ifname;
++    ev.dv[0].data_length = 16;
++    if (payload && payload_len > 0) {
++        if (payload_len > 1536U) payload_len = 1536U;
++        ev.dv[1].data_ptr    = (void *)(uintptr_t)payload;
++        ev.dv[1].data_length = payload_len;
++    }
++    ++a1260_a80211_events;
++    return kev_post_msg(&ev);
++}
++
++void
 +a1260_en0_init(void)
 +{
 +    if (!PE_mt6580_selected() || a1260_en0_ifp)
@@ -2232,9 +2503,14 @@ index 0000000..7cd904a
 +
 +    a1260_en0_lck_grp = lck_grp_alloc_init("a1260_en0", LCK_GRP_ATTR_NULL);
 +    a1260_en0_lock = lck_mtx_alloc_init(a1260_en0_lck_grp, LCK_ATTR_NULL);
++    a1260_a80211_call_lock = lck_mtx_alloc_init(a1260_en0_lck_grp, LCK_ATTR_NULL);
++    a1260_a80211_lock = lck_mtx_alloc_init(a1260_en0_lck_grp, LCK_ATTR_NULL);
 +    a1260_en0_tx_ring = (struct a1260_en0_tx_slot *)_MALLOC(
 +        sizeof(struct a1260_en0_tx_slot) * A1260_EN0_TX_SLOTS, M_DEVBUF, M_WAITOK | M_ZERO);
-+    if (!a1260_en0_lock || !a1260_en0_tx_ring) {
++    a1260_a80211_req_buf = (uint8_t *)_MALLOC(A1260_A80211_MAX_DATA, M_DEVBUF, M_WAITOK | M_ZERO);
++    a1260_a80211_rep_buf = (uint8_t *)_MALLOC(A1260_A80211_MAX_DATA, M_DEVBUF, M_WAITOK | M_ZERO);
++    if (!a1260_en0_lock || !a1260_a80211_call_lock || !a1260_a80211_lock ||
++        !a1260_en0_tx_ring || !a1260_a80211_req_buf || !a1260_a80211_rep_buf) {
 +        printf("A1260 en0: alloc failed\n");
 +        return;
 +    }
@@ -2285,6 +2561,8 @@ index 0000000..7cd904a
 +        a1260_en0_ifp = NULL;
 +        return;
 +    }
++
++    bpfattach(a1260_en0_ifp, DLT_EN10MB, ETHER_HDR_LEN);
 +
 +    a1260_en0_ready = 1U;
 +    printf("A1260 en0: native BSD Ethernet attached (mac=%02x:%02x:%02x:%02x:%02x:%02x)\n",
@@ -3536,10 +3814,10 @@ index 0000000..dd8ba53
 +
 +#endif
 diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabDisplay.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabDisplay.cpp
-index 8c54055..ea236cf 100644
+index 8c54055..43e269a 100644
 --- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabDisplay.cpp
 +++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabDisplay.cpp
-@@ -7,13 +7,43 @@
+@@ -7,13 +7,45 @@
  #include <IOKit/IOBufferMemoryDescriptor.h>
  #include <IOKit/IOWorkLoop.h>
  #include <IOKit/IOTimerEventSource.h>
@@ -3572,6 +3850,8 @@ index 8c54055..ea236cf 100644
 +extern volatile uint32_t a1260_fb_ovl_vsync_active;
 +extern int a1260_fb_present_bgra(const uint8_t *src, uint32_t bytes, uint32_t rowBytes);
 +extern int a1260_fb_blend_bgra(const uint8_t *src, uint32_t bytes, uint32_t rowBytes);
++extern int a1260_fb_present_scaled_bgra(const uint8_t *src, uint32_t srcW, uint32_t srcH, uint32_t srcRowBytes);
++extern int a1260_fb_blend_bgra_scaled(const uint8_t *src, uint32_t srcW, uint32_t srcH, uint32_t srcRowBytes);
 +extern void flush_dcache(vm_offset_t va, unsigned length, boolean_t phys);
 +struct proc;
 +extern int proc_selfpid(void);
@@ -3583,7 +3863,7 @@ index 8c54055..ea236cf 100644
  extern int ios7lab_realview_present_framebuffer(uint32_t physical);
  extern int ios7lab_realview_framebuffer_vblank(uint32_t physical);
  }
-@@ -21,17 +51,25 @@ extern int ios7lab_realview_framebuffer_vblank(uint32_t physical);
+@@ -21,17 +53,44 @@ extern int ios7lab_realview_framebuffer_vblank(uint32_t physical);
  #if BOARD_CONFIG_ARMPBA8
  static IOLock *primaryLock;
  static IOMemoryDescriptor *primaryPixels;
@@ -3596,7 +3876,26 @@ index 8c54055..ea236cf 100644
  static const uint32_t primarySurfaceID = 1;
  static uint32_t activeScanoutSurfaceID = primarySurfaceID;
 -enum { IOS7LAB_MAX_OFFSCREEN = 64, IOS7LAB_SCANOUT_SLOTS = 8 };
-+enum { IOS7LAB_MAX_OFFSCREEN = 1024, IOS7LAB_SCANOUT_SLOTS = 8, A1260_BIG_SURFACE_SLOTS = 19 };
++enum { IOS7LAB_MAX_OFFSCREEN = 1024, IOS7LAB_SCANOUT_SLOTS = 8, A1260_BIG_SURFACE_SLOTS = 11 };
++
++/* Virtual Retina 2x display for A1260 (480x800 physical 3:5 panel):
++ * 640x1068 @ 2x = 320x534 pt (exact stock iPod touch 320 pt width, 3:5 panel aspect),
++ * bilinearly downscaled 4:3 into 480x800 OVL0 ping-pong buffers (0xbf400000 / 0xbf600000). */
++static const uint32_t a1260VirtWidth  = 640U;
++static const uint32_t a1260VirtHeight = 1072U;
++static const uint32_t a1260VirtRow    = 2560U;
++static const uint32_t a1260VirtBytes  = 2560U * 1072U;
++static IOMemoryDescriptor *a1260PhysFbDesc[2] = { 0, 0 };
++static uint32_t g_a1260_gpu_blitted_sid = 0;
++
++static inline uint32_t ios7lab_disp_w(void)
++{
++    return PE_mt6580_selected() ? a1260VirtWidth : (uint32_t)PE_state.video.v_width;
++}
++static inline uint32_t ios7lab_disp_h(void)
++{
++    return PE_mt6580_selected() ? a1260VirtHeight : (uint32_t)PE_state.video.v_height;
++}
  
  struct IOS7LabOffscreenSurface {
      uint32_t id;
@@ -3610,7 +3909,7 @@ index 8c54055..ea236cf 100644
      IOMemoryDescriptor *pixels;
      IOMemoryDescriptor *control;
      IOMemoryMap *kernelPixels;
-@@ -41,7 +79,10 @@ struct IOS7LabOffscreenSurface {
+@@ -41,7 +100,10 @@ struct IOS7LabOffscreenSurface {
  static IOS7LabOffscreenSurface offscreenSurfaces[IOS7LAB_MAX_OFFSCREEN];
  static uint32_t nextOffscreenSurfaceID = 1;
  static uint32_t offscreenHeapBytes;
@@ -3622,7 +3921,18 @@ index 8c54055..ea236cf 100644
  static const uint32_t offscreenPoolBase = 0x3e000000U;
  static const uint32_t offscreenSlotBytes = 0x301000U;
  static const uint32_t offscreenPixelBytes = 0x258000U;
-@@ -109,6 +150,45 @@ static bool ios7lab_primary_ready(void)
+@@ -83,8 +145,8 @@ static bool ios7lab_fullframe_scanout_layout(const uint32_t *words, uint32_t sur
+     memcpy(expected, words, 4 * sizeof(uint32_t)); /* Original frame timestamps. */
+     expected[6] = words[6];                       /* Separately validated transaction. */
+     expected[7] = surfaceID;
+-    expected[13] = expected[29] = expected[53] = (uint32_t)PE_state.video.v_width;
+-    expected[14] = expected[30] = expected[54] = (uint32_t)PE_state.video.v_height;
++    expected[13] = expected[29] = expected[53] = ios7lab_disp_w();
++    expected[14] = expected[30] = expected[54] = ios7lab_disp_h();
+     expected[43] = 1;
+     expected[67] = words[67];
+     expected[68] = words[68];
+@@ -109,6 +171,45 @@ static bool ios7lab_primary_ready(void)
      }
      uint64_t physical = PE_state.video.v_baseAddr;
      uint64_t bytes = (uint64_t)PE_state.video.v_rowBytes * PE_state.video.v_height;
@@ -3633,13 +3943,13 @@ index 8c54055..ea236cf 100644
 +            IOLockUnlock(primaryLock);
 +            return false;
 +        }
-+        /* Match 2048-byte row stride with offscreen fullscreen scanout surfaces (l0=2)
-+         * so OVL_L3_PITCH never changes between 1920 and 2048 during double-buffered flips! */
-+        uint32_t pRow = (PE_state.video.v_width == 480 && PE_state.video.v_height == 800)
-+            ? 2048U : (uint32_t)PE_state.video.v_rowBytes;
-+        uint64_t pBytes = (uint64_t)pRow * PE_state.video.v_height;
++        /* Primary virtual Retina surface (640x1068, row=2560, 2.61 MiB) placed in slot 0
++         * (0xbd000000..0xbd300000) of the 40 MiB contiguous display pool; physical 480x800
++         * OVL0 ping-pong buffers occupy 0xbf400000..0xbf800000. */
++        uint32_t pRow = a1260VirtRow;
++        uint64_t pBytes = (uint64_t)a1260VirtBytes;
 +        IOMemoryDescriptor *pixels = IOMemoryDescriptor::withPhysicalAddress(
-+            (IOPhysicalAddress)0xbf600000U, (IOByteCount)pBytes, kIODirectionInOut);
++            (IOPhysicalAddress)0xbd000000U, (IOByteCount)pBytes, kIODirectionInOut);
 +        IOBufferMemoryDescriptor *control = IOBufferMemoryDescriptor::withOptions(
 +            kIODirectionInOut | kIOMemoryKernelUserShared, 4096, 4096);
 +        IOMemoryMap *kmap = pixels ? pixels->map(kIOMapCopybackCache) : 0;
@@ -3660,45 +3970,52 @@ index 8c54055..ea236cf 100644
 +        primaryRowBytes = pRow;
 +        primaryUseCount = 0;
 +        primaryGpuClean = false;
-+        kprintf("A1260 display primary surface id=1 %lux%lu row=%u bytes=%u (0xbf600000 OVL0 zero-copy)\n",
-+                PE_state.video.v_width, PE_state.video.v_height, primaryRowBytes, primaryBytes);
++        kprintf("A1260 display primary surface id=1 %ux%u row=%u bytes=%u (0xbd000000 -> 480x800 OVL0)\n",
++                a1260VirtWidth, a1260VirtHeight, primaryRowBytes, primaryBytes);
 +        IOLockUnlock(primaryLock);
 +        return true;
 +    }
      if (PE_state.video.v_depth != 32 || !PE_state.video.v_width || !PE_state.video.v_height ||
          PE_state.video.v_width > 2048 || PE_state.video.v_height > 2048 ||
          PE_state.video.v_rowBytes < PE_state.video.v_width * 4 || bytes > 16 * 1024 * 1024 ||
-@@ -148,6 +228,80 @@ static IOReturn ios7lab_present_owned_scanout(uint32_t id)
+@@ -148,6 +249,87 @@ static IOReturn ios7lab_present_owned_scanout(uint32_t id)
      IOS7LabOffscreenSurface retired;
      bzero(&retired, sizeof(retired));
      IOLockLock(primaryLock);
 +    if (PE_mt6580_selected()) {
 +        const uint8_t *src = 0;
-+        uint32_t length = 0, row = 0, phys = 0;
++        uint32_t length = 0, row = 0, phys = 0, srcW = 0, srcH = 0;
 +        bool gpuClean = false;
 +        IOS7LabOffscreenSurface *surf = 0;
 +        if (id == primarySurfaceID && primaryKernelPixels && primaryKernelPixels->getAddress()) {
 +            src = (const uint8_t *)primaryKernelPixels->getAddress();
 +            length = primaryBytes;
-+            row = primaryRowBytes ? primaryRowBytes : (uint32_t)PE_state.video.v_rowBytes;
-+            phys = 0xbf600000U;
++            row = primaryRowBytes ? primaryRowBytes : a1260VirtRow;
++            srcW = a1260VirtWidth;
++            srcH = a1260VirtHeight;
 +            gpuClean = primaryGpuClean;
 +            primaryGpuClean = false;
 +        } else {
 +            for (unsigned i = 0; i < IOS7LAB_MAX_OFFSCREEN; ++i) {
 +                IOS7LabOffscreenSurface *s = &offscreenSurfaces[i];
 +                if (s->id != id) continue;
++                bool matchSize = (s->width == a1260VirtWidth && s->height == a1260VirtHeight) ||
++                                 (s->width == PE_state.video.v_width && s->height == PE_state.video.v_height);
 +                if ((s->references || id == activeScanoutSurfaceID) &&
-+                    s->kernelPixels && s->kernelPixels->getAddress() &&
-+                    s->width == PE_state.video.v_width && s->height == PE_state.video.v_height) {
++                    s->kernelPixels && s->kernelPixels->getAddress() && matchSize) {
 +                    src = (const uint8_t *)s->kernelPixels->getAddress();
 +                    length = s->allocationSize;
 +                    row = s->rowBytes;
++                    srcW = s->width;
++                    srcH = s->height;
 +                    if (s->pixelFormat == 0x42475241U && s->scanoutPhysical &&
++                        s->width == PE_state.video.v_width && s->height == PE_state.video.v_height &&
 +                        (row == 1920U || row == 2048U)) {
 +                        phys = s->scanoutPhysical;
 +                        gpuClean = s->gpuClean;
 +                        surf = s;
++                    } else if (s->gpuClean) {
++                        s->gpuClean = false;
 +                    }
 +                }
 +                break;
@@ -3708,7 +4025,7 @@ index 8c54055..ea236cf 100644
 +#if A1260_ENTRY_CHECK == 14
 +            bool flipped = false;
 +            if (phys) {
-+                /* If surface was drawn by CPU (not Zero-Copy Mali PP), clean CPU D-cache first */
++                /* Direct 480x800 zero-copy flip path */
 +                if (!gpuClean)
 +                    flush_dcache((vm_offset_t)src, length, FALSE);
 +                else if (surf)
@@ -3718,7 +4035,7 @@ index 8c54055..ea236cf 100644
 +            if (flipped)
 +                result = kIOReturnSuccess;
 +            else
-+                result = a1260_fb_present_bgra(src, length, row) ? kIOReturnSuccess : kIOReturnIOError;
++                result = a1260_fb_present_scaled_bgra(src, srcW, srcH, row) ? kIOReturnSuccess : kIOReturnIOError;
 +#else
 +            result = kIOReturnSuccess;
 +#endif
@@ -3749,7 +4066,7 @@ index 8c54055..ea236cf 100644
      uint32_t physical = 0;
      if (id == primarySurfaceID && primaryPixels)
          physical = (uint32_t)PE_state.video.v_baseAddr;
-@@ -207,6 +361,68 @@ static IOReturn ios7lab_present_owned_scanout(uint32_t id)
+@@ -207,6 +389,99 @@ static IOReturn ios7lab_present_owned_scanout(uint32_t id)
      return result;
  }
  
@@ -3762,11 +4079,26 @@ index 8c54055..ea236cf 100644
 +    IOMemoryDescriptor *found = 0;
 +    uint32_t w = 0, h = 0, row = 0, sz = 0;
 +    IOLockLock(primaryLock);
-+    if (surfaceId == primarySurfaceID && primaryPixels) {
++    if (PE_mt6580_selected() && (surfaceId == 0x7fff0000U || surfaceId == 0x7fff0001U)) {
++        uint32_t idx = surfaceId & 1U;
++        if (!a1260PhysFbDesc[idx]) {
++            a1260PhysFbDesc[idx] = IOMemoryDescriptor::withPhysicalAddress(
++                (IOPhysicalAddress)(idx ? 0xbf600000U : 0xbf400000U),
++                (IOByteCount)(2048U * 800U), kIODirectionInOut);
++        }
++        if (a1260PhysFbDesc[idx]) {
++            found = a1260PhysFbDesc[idx];
++            found->retain();
++            w = 480U;
++            h = 800U;
++            row = 2048U;
++            sz = 2048U * 800U;
++        }
++    } else if (surfaceId == primarySurfaceID && primaryPixels) {
 +        found = primaryPixels;
 +        found->retain();
-+        w = (uint32_t)PE_state.video.v_width;
-+        h = (uint32_t)PE_state.video.v_height;
++        w = ios7lab_disp_w();
++        h = ios7lab_disp_h();
 +        row = primaryRowBytes ? primaryRowBytes : (uint32_t)PE_state.video.v_rowBytes;
 +        sz = primaryBytes;
 +    } else {
@@ -3795,6 +4127,22 @@ index 8c54055..ea236cf 100644
 +
 +extern "C" IOReturn a1260_iosurface_present(uint32_t surfaceId)
 +{
++#if A1260_ENTRY_CHECK == 14
++    if (PE_mt6580_selected() && (surfaceId & 0xff000000U) == 0x7f000000U) {
++        uint32_t ppIdx = (surfaceId >> 20) & 1U;
++        uint32_t origSid = surfaceId & 0xfffffU;
++        uint32_t pa = ppIdx ? 0xbf600000U : 0xbf400000U;
++        if (a1260_fb_flip_phys(pa, 2048U)) {
++            if (primaryLock) {
++                IOLockLock(primaryLock);
++                g_a1260_gpu_blitted_sid = origSid;
++                IOLockUnlock(primaryLock);
++            }
++            return kIOReturnSuccess;
++        }
++        return kIOReturnIOError;
++    }
++#endif
 +    return ios7lab_present_owned_scanout(surfaceId);
 +}
 +
@@ -3818,7 +4166,7 @@ index 8c54055..ea236cf 100644
  static IOReturn ios7lab_wait_owned_scanout(uint32_t id, unsigned maximumPolls = 100)
  {
      IOReturn result = kIOReturnNotFound;
-@@ -248,7 +464,7 @@ class IOS7LabSurfaceClient : public IOUserClient {
+@@ -248,7 +523,7 @@ class IOS7LabSurfaceClient : public IOUserClient {
          uint32_t id;
          IOMemoryMap *pixels;
          IOMemoryMap *control;
@@ -3827,7 +4175,7 @@ index 8c54055..ea236cf 100644
      IOReturn describe(IOExternalMethodArguments *args);
      IOReturn describeOffscreen(uint32_t id, IOExternalMethodArguments *args, bool acquireReference);
      IOReturn createOffscreen(IOExternalMethodArguments *args);
-@@ -286,10 +502,17 @@ bool IOS7LabSurfaceClient::initWithTask(task_t task, void *security, UInt32 type
+@@ -286,10 +561,17 @@ bool IOS7LabSurfaceClient::initWithTask(task_t task, void *security, UInt32 type
      ownerTask = 0;
      mappingLock = 0;
      pixelsMap = controlMap = 0;
@@ -3847,7 +4195,7 @@ index 8c54055..ea236cf 100644
      task_reference(task);
      ownerTask = task;
      return true;
-@@ -303,7 +526,7 @@ void IOS7LabSurfaceClient::releaseMaps(void)
+@@ -303,7 +585,7 @@ void IOS7LabSurfaceClient::releaseMaps(void)
  
  void IOS7LabSurfaceClient::releaseOffscreen(unsigned index)
  {
@@ -3856,7 +4204,7 @@ index 8c54055..ea236cf 100644
      uint32_t id = offscreenMaps[index].id;
      if (offscreenMaps[index].pixels) offscreenMaps[index].pixels->release();
      if (offscreenMaps[index].control) offscreenMaps[index].control->release();
-@@ -326,6 +549,7 @@ void IOS7LabSurfaceClient::releaseOffscreen(unsigned index)
+@@ -326,6 +608,7 @@ void IOS7LabSurfaceClient::releaseOffscreen(unsigned index)
              kernelControl = surface->kernelControl;
              preparedUserBuffer = surface->preparedUserBuffer;
              if (!surface->scanoutPhysical) offscreenHeapBytes -= surface->allocationSize;
@@ -3864,7 +4212,7 @@ index 8c54055..ea236cf 100644
              bzero(surface, sizeof(*surface));
          }
          break;
-@@ -340,6 +564,14 @@ void IOS7LabSurfaceClient::releaseOffscreen(unsigned index)
+@@ -340,6 +623,14 @@ void IOS7LabSurfaceClient::releaseOffscreen(unsigned index)
      if (control) control->release();
  }
  
@@ -3879,7 +4227,7 @@ index 8c54055..ea236cf 100644
  IOReturn IOS7LabSurfaceClient::describeOffscreen(uint32_t id,
      IOExternalMethodArguments *args, bool acquireReference)
  {
-@@ -369,6 +601,7 @@ IOReturn IOS7LabSurfaceClient::describeOffscreen(uint32_t id,
+@@ -369,6 +660,7 @@ IOReturn IOS7LabSurfaceClient::describeOffscreen(uint32_t id,
          geometry.bytesPerRow = offscreenSurfaces[i].rowBytes;
          geometry.allocationSize = offscreenSurfaces[i].allocationSize;
          geometry.pixelFormat = offscreenSurfaces[i].pixelFormat;
@@ -3887,7 +4235,7 @@ index 8c54055..ea236cf 100644
          if (acquireReference) ++offscreenSurfaces[i].references;
          break;
      }
-@@ -377,6 +610,7 @@ IOReturn IOS7LabSurfaceClient::describeOffscreen(uint32_t id,
+@@ -377,6 +669,7 @@ IOReturn IOS7LabSurfaceClient::describeOffscreen(uint32_t id,
          return kIOReturnNotFound;
  
      ClientOffscreenMap *mapping = &offscreenMaps[mapIndex];
@@ -3895,7 +4243,7 @@ index 8c54055..ea236cf 100644
      if (!mapping->id) mapping->id = id;
      if (!mapping->pixels)
          mapping->pixels = pixels->createMappingInTask(ownerTask, 0, kIOMapAnywhere | kIOMapCopybackCache);
-@@ -389,6 +623,26 @@ IOReturn IOS7LabSurfaceClient::describeOffscreen(uint32_t id,
+@@ -389,6 +682,26 @@ IOReturn IOS7LabSurfaceClient::describeOffscreen(uint32_t id,
          releaseOffscreen((unsigned)mapIndex);
          return kIOReturnNoMemory;
      }
@@ -3922,7 +4270,7 @@ index 8c54055..ea236cf 100644
  
      uint32_t info[0x548 / 4];
      bzero(info, sizeof(info));
-@@ -400,20 +654,76 @@ IOReturn IOS7LabSurfaceClient::describeOffscreen(uint32_t id,
+@@ -400,20 +713,76 @@ IOReturn IOS7LabSurfaceClient::describeOffscreen(uint32_t id,
      info[7] = geometry.height;
      info[8] = geometry.bytesPerRow;
      info[10] = geometry.pixelFormat;
@@ -4001,7 +4349,7 @@ index 8c54055..ea236cf 100644
      if (args->scalarInputCount || !args->structureInput ||
          args->structureInputSize != sizeof(ios7lab_fullscreen_surface_request) ||
          memcmp(args->structureInput, ios7lab_fullscreen_surface_request,
-@@ -447,7 +757,7 @@ IOReturn IOS7LabSurfaceClient::createSurface(const IOS7LabSimpleSurfaceRequest *
+@@ -447,7 +816,7 @@ IOReturn IOS7LabSurfaceClient::createSurface(const IOS7LabSimpleSurfaceRequest *
  {
      uint32_t id = 0;
      bool userBuffer = geometry->memoryAddressLow != 0;
@@ -4010,19 +4358,19 @@ index 8c54055..ea236cf 100644
          geometry->bytesPerRow == 2560 && geometry->pixelFormat == 0x42475241U &&
          geometry->allocationSize <= offscreenControlOffset;
      IOLockLock(primaryLock);
-@@ -461,19 +771,37 @@ IOReturn IOS7LabSurfaceClient::createSurface(const IOS7LabSimpleSurfaceRequest *
+@@ -461,19 +830,37 @@ IOReturn IOS7LabSurfaceClient::createSurface(const IOS7LabSimpleSurfaceRequest *
              if (!busy) { physical = candidate; break; }
          }
          if (!physical) { IOLockUnlock(primaryLock); return kIOReturnNoResources; }
 -    } else if (geometry->allocationSize > offscreenHeapLimit - offscreenHeapBytes) {
 +    } else if (PE_mt6580_selected() && !userBuffer &&
-+               geometry->width == PE_state.video.v_width &&
-+               geometry->height == PE_state.video.v_height &&
-+               geometry->allocationSize <= 0x1f0000U) {
-+        /* Dedicated 20x 2 MiB (40 MiB @ 0xbd000000..0xbf800000) contiguous WB-WA DRAM pool
-+         * EXCLUSIVELY for full-screen 480x800 scanout surfaces -> 100% OVL0 hardware zero-copy flip! */
++               geometry->width == a1260VirtWidth &&
++               geometry->height == a1260VirtHeight &&
++               geometry->allocationSize <= 0x2f0000U) {
++        /* Dedicated 11x 3 MiB (33 MiB @ 0xbd300000..0xbf400000) contiguous WB-WA DRAM pool
++         * for full-screen 640x1068 scanout surfaces -> zero-copy Mali-400 PP writeback! */
 +        for (unsigned slot = 0; slot < A1260_BIG_SURFACE_SLOTS; ++slot) {
-+            uint32_t candidate = 0xbd000000U + slot * 0x200000U;
++            uint32_t candidate = 0xbd300000U + slot * 0x300000U;
 +            bool busy = false;
 +            for (unsigned j = 0; j < IOS7LAB_MAX_OFFSCREEN; ++j)
 +                if (offscreenSurfaces[j].id && offscreenSurfaces[j].scanoutPhysical == candidate) { busy = true; break; }
@@ -4047,12 +4395,12 @@ index 8c54055..ea236cf 100644
          IOMemoryDescriptor *control = fullFrame ? IOMemoryDescriptor::withPhysicalAddress(
              (IOPhysicalAddress)(physical + offscreenControlOffset), 4096, kIODirectionInOut) :
 +            physical ? IOMemoryDescriptor::withPhysicalAddress(
-+                (IOPhysicalAddress)(physical + 0x1f0000U),
++                (IOPhysicalAddress)(physical + 0x2f0000U),
 +                4096, kIODirectionInOut) :
              IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared, 4096, 4096);
          bool preparedUserBuffer = userBuffer && pixels && pixels->prepare(kIODirectionInOut) == kIOReturnSuccess;
          if (userBuffer && !preparedUserBuffer) {
-@@ -501,18 +829,24 @@ IOReturn IOS7LabSurfaceClient::createSurface(const IOS7LabSimpleSurfaceRequest *
+@@ -501,18 +888,24 @@ IOReturn IOS7LabSurfaceClient::createSurface(const IOS7LabSimpleSurfaceRequest *
          id = nextOffscreenSurfaceID;
          offscreenSurfaces[i].id = id;
          offscreenSurfaces[i].references = 1;
@@ -4078,7 +4426,7 @@ index 8c54055..ea236cf 100644
          if (userBuffer)
              IOLog("IOS7LAB surface wraps client image id=%u width=%u height=%u row=%u bytes=%u\n",
                    id, geometry->width, geometry->height, geometry->bytesPerRow, geometry->allocationSize);
-@@ -524,8 +858,35 @@ IOReturn IOS7LabSurfaceClient::createSurface(const IOS7LabSimpleSurfaceRequest *
+@@ -524,8 +917,35 @@ IOReturn IOS7LabSurfaceClient::createSurface(const IOS7LabSimpleSurfaceRequest *
      }
      IOReturn result = describeOffscreen(id, args, false);
      if (result != kIOReturnSuccess) {
@@ -4116,7 +4464,7 @@ index 8c54055..ea236cf 100644
      }
      return result;
  }
-@@ -533,8 +894,12 @@ IOReturn IOS7LabSurfaceClient::createSurface(const IOS7LabSimpleSurfaceRequest *
+@@ -533,8 +953,12 @@ IOReturn IOS7LabSurfaceClient::createSurface(const IOS7LabSimpleSurfaceRequest *
  void IOS7LabSurfaceClient::free(void)
  {
      releaseMaps();
@@ -4131,16 +4479,20 @@ index 8c54055..ea236cf 100644
      if (mappingLock) { IOLockFree(mappingLock); mappingLock = 0; }
      if (ownerTask) { task_deallocate(ownerTask); ownerTask = 0; }
      IOUserClient::free();
-@@ -573,7 +938,7 @@ IOReturn IOS7LabSurfaceClient::describe(IOExternalMethodArguments *args)
+@@ -571,9 +995,9 @@ IOReturn IOS7LabSurfaceClient::describe(IOExternalMethodArguments *args)
+     info[2] = (uint32_t)controlMap->getAddress();
+     info[4] = primarySurfaceID;
      info[5] = primaryBytes;
-     info[6] = (uint32_t)PE_state.video.v_width;
-     info[7] = (uint32_t)PE_state.video.v_height;
+-    info[6] = (uint32_t)PE_state.video.v_width;
+-    info[7] = (uint32_t)PE_state.video.v_height;
 -    info[8] = (uint32_t)PE_state.video.v_rowBytes;
++    info[6] = ios7lab_disp_w();
++    info[7] = ios7lab_disp_h();
 +    info[8] = primaryRowBytes ? primaryRowBytes : (uint32_t)PE_state.video.v_rowBytes;
      info[10] = 0x42475241U; /* BGRA */
      info[14] = 0x01010004U; /* uint16 bytes=4, uint8 elementWidth=1, uint8 elementHeight=1 */
      info[15] = 1;           /* Preserve existing adjacent descriptor word; not elementHeight. */
-@@ -635,6 +1000,7 @@ IOReturn IOS7LabSurfaceClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -635,6 +1059,7 @@ IOReturn IOS7LabSurfaceClient::externalMethod(uint32_t selector, IOExternalMetho
                  for (unsigned i = 0; i < IOS7LAB_MAX_OFFSCREEN; ++i) {
                      if (offscreenMaps[i].id != id) continue;
                      releaseOffscreen(i);
@@ -4148,7 +4500,7 @@ index 8c54055..ea236cf 100644
                      result = kIOReturnSuccess;
                      break;
                  }
-@@ -669,21 +1035,75 @@ IOReturn IOS7LabSurfaceClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -669,21 +1094,75 @@ IOReturn IOS7LabSurfaceClient::externalMethod(uint32_t selector, IOExternalMetho
              } else result = kIOReturnNotFound;
              IOLockUnlock(primaryLock);
          }
@@ -4225,7 +4577,7 @@ index 8c54055..ea236cf 100644
      IOLog("IOS7LAB surface open type=%u\n", (unsigned int)type);
      if (type != 0 || !handler) return kIOReturnBadArgument;
      *handler = 0;
-@@ -729,10 +1149,19 @@ class IOS7LabFramebufferClient : public IOUserClient {
+@@ -729,10 +1208,19 @@ class IOS7LabFramebufferClient : public IOUserClient {
      io_user_reference_t vsyncRefcon;
      bool vsyncEnabled;
      uint64_t vsyncCount;
@@ -4245,7 +4597,7 @@ index 8c54055..ea236cf 100644
      virtual IOService *getService(void) { return getProvider(); }
      virtual bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties);
      virtual void free(void);
-@@ -743,6 +1172,218 @@ public:
+@@ -743,6 +1231,218 @@ public:
          IOExternalMethodDispatch *dispatch = 0, OSObject *target = 0, void *reference = 0);
  };
  
@@ -4464,7 +4816,7 @@ index 8c54055..ea236cf 100644
  class IOMobileFramebuffer : public IOService {
      OSDeclareDefaultStructors(IOMobileFramebuffer);
  public:
-@@ -776,9 +1417,18 @@ bool IOS7LabFramebufferClient::initWithTask(task_t task, void *security,
+@@ -776,9 +1476,18 @@ bool IOS7LabFramebufferClient::initWithTask(task_t task, void *security,
      vsyncCallback = vsyncRefcon = 0;
      vsyncEnabled = false;
      vsyncCount = 0;
@@ -4483,7 +4835,7 @@ index 8c54055..ea236cf 100644
      vsyncWorkLoop = IOWorkLoop::workLoop();
      vsyncTimer = IOTimerEventSource::timerEventSource(this,
          &IOS7LabFramebufferClient::vsyncTimerFired);
-@@ -788,12 +1438,263 @@ bool IOS7LabFramebufferClient::initWithTask(task_t task, void *security,
+@@ -788,12 +1497,263 @@ bool IOS7LabFramebufferClient::initWithTask(task_t task, void *security,
      return true;
  }
  
@@ -4748,7 +5100,7 @@ index 8c54055..ea236cf 100644
      IOLockUnlock(transactionLock);
  }
  
-@@ -807,9 +1708,65 @@ void IOS7LabFramebufferClient::vsyncTimerFired(OSObject *owner,
+@@ -807,9 +1767,65 @@ void IOS7LabFramebufferClient::vsyncTimerFired(OSObject *owner,
  void IOS7LabFramebufferClient::emitVsync(IOTimerEventSource *sender)
  {
      OSAsyncReference64 reference;
@@ -4815,7 +5167,7 @@ index 8c54055..ea236cf 100644
      uint64_t interval = __OSAbsoluteTime(intervalTime);
      io_user_reference_t values[6] = {
          (uint32_t)now, (uint32_t)(now >> 32),
-@@ -821,11 +1778,23 @@ void IOS7LabFramebufferClient::emitVsync(IOTimerEventSource *sender)
+@@ -821,11 +1837,23 @@ void IOS7LabFramebufferClient::emitVsync(IOTimerEventSource *sender)
          IOLockUnlock(transactionLock);
          return;
      }
@@ -4841,7 +5193,7 @@ index 8c54055..ea236cf 100644
      static unsigned int logs;
      if (logs++ < 24)
          IOLog("IOS7LAB vsync notification count=%llu result=%x now=%llu interval=%llu\n",
-@@ -842,8 +1811,45 @@ void IOS7LabFramebufferClient::emitVsync(IOTimerEventSource *sender)
+@@ -842,8 +1870,45 @@ void IOS7LabFramebufferClient::emitVsync(IOTimerEventSource *sender)
                    (unsigned long long)now, (unsigned long long)interval);
      }
      IOLockLock(transactionLock);
@@ -4889,7 +5241,7 @@ index 8c54055..ea236cf 100644
      IOLockUnlock(transactionLock);
  }
  
-@@ -857,6 +1863,8 @@ IOReturn IOS7LabFramebufferClient::registerNotificationPort(mach_port_t port,
+@@ -857,6 +1922,8 @@ IOReturn IOS7LabFramebufferClient::registerNotificationPort(mach_port_t port,
      vsyncPort = port;
      IOLockUnlock(transactionLock);
      if (oldPort) releaseNotificationPort(oldPort);
@@ -4898,7 +5250,7 @@ index 8c54055..ea236cf 100644
      IOLog("IOS7LAB framebuffer notification-port type=0 port=%x refcon=%llx\n",
            port, refCon);
      return kIOReturnSuccess;
-@@ -956,6 +1964,124 @@ void IOS7LabFramebufferClient::noteWaitMetadata(uint32_t reason, uint32_t known,
+@@ -956,6 +2023,124 @@ void IOS7LabFramebufferClient::noteWaitMetadata(uint32_t reason, uint32_t known,
          (unsigned long long)begin, (unsigned long long)backendBegin, (unsigned long long)end);
  }
  
@@ -5023,7 +5375,7 @@ index 8c54055..ea236cf 100644
  IOReturn IOS7LabFramebufferClient::externalMethod(uint32_t selector,
      IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *)
  {
-@@ -966,8 +2092,238 @@ IOReturn IOS7LabFramebufferClient::externalMethod(uint32_t selector,
+@@ -966,8 +2151,255 @@ IOReturn IOS7LabFramebufferClient::externalMethod(uint32_t selector,
          IOLog("IOS7LAB framebuffer method=%u scalar-in=%u struct-in=%u scalar-out=%u struct-out=%u\n",
                selector, args->scalarInputCount, args->structureInputSize,
                args->scalarOutputCount, args->structureOutputSize);
@@ -5080,8 +5432,8 @@ index 8c54055..ea236cf 100644
 +                IOLockLock(primaryLock);
 +                for (unsigned i = 0; i < IOS7LAB_MAX_OFFSCREEN; ++i) {
 +                    IOS7LabOffscreenSurface *s = &offscreenSurfaces[i];
-+                    if (s->id >= 5 && s->width == PE_state.video.v_width &&
-+                        s->height == PE_state.video.v_height && s->kernelPixels && s->kernelPixels->getAddress()) {
++                    if (s->id >= 5 && s->width == ios7lab_disp_w() &&
++                        s->height == ios7lab_disp_h() && s->kernelPixels && s->kernelPixels->getAddress()) {
 +                        layers[0] = s->id;
 +                        break;
 +                    }
@@ -5101,11 +5453,13 @@ index 8c54055..ea236cf 100644
 +                if (!sid) continue;
 +                IOLockLock(primaryLock);
 +                const uint8_t *src = 0;
-+                uint32_t length = 0, row = 0;
++                uint32_t length = 0, row = 0, srcW = 0, srcH = 0;
 +                if (sid == primarySurfaceID && primaryKernelPixels && primaryKernelPixels->getAddress()) {
 +                    src = (const uint8_t *)primaryKernelPixels->getAddress();
 +                    length = primaryBytes;
-+                    row = (uint32_t)PE_state.video.v_rowBytes;
++                    row = primaryRowBytes ? primaryRowBytes : (uint32_t)PE_state.video.v_rowBytes;
++                    srcW = ios7lab_disp_w();
++                    srcH = ios7lab_disp_h();
 +#if A1260_ENTRY_CHECK == 14
 +                    if (li == 0 && primaryControl && primaryControl->getBytesNoCopy())
 +                        primarySeed = ((uint32_t *)primaryControl->getBytesNoCopy())[2];
@@ -5118,6 +5472,8 @@ index 8c54055..ea236cf 100644
 +                            src = (const uint8_t *)s->kernelPixels->getAddress();
 +                            length = s->allocationSize;
 +                            row = s->rowBytes;
++                            srcW = s->width;
++                            srcH = s->height;
 +                        }
 +#if A1260_ENTRY_CHECK == 14
 +                        if (li == 0 && s->kernelControl && s->kernelControl->getAddress())
@@ -5144,10 +5500,23 @@ index 8c54055..ea236cf 100644
 +                IOLockUnlock(primaryLock);
 +                if (!presentedBase) {
 +#if A1260_ENTRY_CHECK == 14
++                    bool gpuBlitted = false;
++                    if (layers[1] == 0 && layers[2] == 0 && primaryLock) {
++                        IOLockLock(primaryLock);
++                        if (g_a1260_gpu_blitted_sid != 0 && g_a1260_gpu_blitted_sid == sid) {
++                            gpuBlitted = true;
++                            g_a1260_gpu_blitted_sid = 0;
++                        }
++                        IOLockUnlock(primaryLock);
++                    }
 +                    bool sameFrame = (layers[1] == 0 && layers[2] == 0 &&
 +                                      primarySeed != 0 &&
 +                                      sid == lastPresSid && primarySeed == lastPresSeed);
-+                    if (sameFrame) {
++                    if (gpuBlitted) {
++                        displayed = kIOReturnSuccess;
++                        lastPresSid = sid;
++                        lastPresSeed = primarySeed;
++                    } else if (sameFrame) {
 +                        displayed = kIOReturnSuccess;
 +                    } else {
 +                        displayed = ios7lab_present_owned_scanout(sid);
@@ -5166,7 +5535,7 @@ index 8c54055..ea236cf 100644
 +                } else if (src) {
 +#if A1260_ENTRY_CHECK == 14
 +                    lastPresSid = 0;
-+                    a1260_fb_blend_bgra(src, length, row);
++                    a1260_fb_blend_bgra_scaled(src, srcW, srcH, row);
 +#endif
 +                }
 +            }
@@ -5262,7 +5631,7 @@ index 8c54055..ea236cf 100644
      if (selector == 5) {
          /* Original SwapEnd submits 0x138 bytes beginning at handle+0x10;
           * SwapBegin's ID at handle+0x28 therefore occupies offset0x18.
-@@ -1114,48 +2470,91 @@ IOReturn IOS7LabFramebufferClient::externalMethod(uint32_t selector,
+@@ -1114,48 +2546,91 @@ IOReturn IOS7LabFramebufferClient::externalMethod(uint32_t selector,
      if (selector == 9 && args->scalarInput && args->scalarInputCount == 2 &&
          !args->structureInputSize && !args->scalarOutputCount && !args->structureOutputSize) {
          IOLockLock(transactionLock);
@@ -5341,8 +5710,8 @@ index 8c54055..ea236cf 100644
 +        }
 +        /* Original 7.1.2 GetDisplaySize: two uint64 output values. */
 +        if (selector == 8 && args->scalarOutput && args->scalarOutputCount == 2) {
-+            args->scalarOutput[0] = PE_state.video.v_width;
-+            args->scalarOutput[1] = PE_state.video.v_height;
++            args->scalarOutput[0] = ios7lab_disp_w();
++            args->scalarOutput[1] = ios7lab_disp_h();
 +            return kIOReturnSuccess;
 +        }
 +        /* Original GetMainDisplay filters selector18 for the primary display. */
@@ -5383,7 +5752,7 @@ index 8c54055..ea236cf 100644
      return kIOReturnUnsupported;
  }
  
-@@ -1163,48 +2562,344 @@ IOReturn IOMobileFramebuffer::newUserClient(task_t task, void *security, UInt32
+@@ -1163,48 +2638,404 @@ IOReturn IOMobileFramebuffer::newUserClient(task_t task, void *security, UInt32
      OSDictionary *properties, IOUserClient **handler)
  {
      static unsigned int logs;
@@ -5591,6 +5960,61 @@ index 8c54055..ea236cf 100644
 +        args->scalarOutput[0] = 0x4;
 +        args->scalarOutputCount = 1;
 +        break;
++    case 10: { /* kAppleKeyStoreKeyWrap: wrap per-item key for securityd Keychain */
++        args->scalarOutputCount = 0;
++        if (in_scalars < 2 || !args->scalarInput || !args->structureInput ||
++            !args->structureOutput || in_struct == 0 || in_struct > 64 ||
++            args->structureOutputSize < in_struct + 8) {
++            ret = kIOReturnBadArgument;
++            break;
++        }
++        uint32_t bag = (uint32_t)args->scalarInput[0];
++        uint32_t cls = (uint32_t)args->scalarInput[1];
++        const uint8_t *in_b = (const uint8_t *)args->structureInput;
++        uint8_t *out_b = (uint8_t *)args->structureOutput;
++        out_b[0] = 'A';
++        out_b[1] = 'K';
++        out_b[2] = 'S';
++        out_b[3] = 'W';
++        out_b[4] = (uint8_t)(cls & 0xffu);
++        out_b[5] = (uint8_t)((cls >> 8) & 0xffu);
++        out_b[6] = (uint8_t)(in_struct & 0xffu);
++        out_b[7] = (uint8_t)((in_struct >> 8) & 0xffu);
++        uint32_t mask = 0xa12605a5u ^ (bag * 0x9e3779b1u) ^ (cls * 0x85ebca6bu);
++        for (uint32_t i = 0; i < in_struct; ++i) {
++            mask = mask * 1664525u + 1013904223u;
++            out_b[8 + i] = in_b[i] ^ (uint8_t)(mask >> 24);
++        }
++        args->structureOutputSize = in_struct + 8;
++        break;
++    }
++    case 11: { /* kAppleKeyStoreKeyUnwrap: unwrap per-item key for securityd Keychain */
++        args->scalarOutputCount = 0;
++        if (in_scalars < 2 || !args->scalarInput || !args->structureInput ||
++            !args->structureOutput || in_struct < 9 || in_struct > 72) {
++            ret = kIOReturnBadArgument;
++            break;
++        }
++        uint32_t bag = (uint32_t)args->scalarInput[0];
++        uint32_t cls = (uint32_t)args->scalarInput[1];
++        const uint8_t *in_b = (const uint8_t *)args->structureInput;
++        uint8_t *out_b = (uint8_t *)args->structureOutput;
++        uint32_t raw_len = (uint32_t)in_b[6] | ((uint32_t)in_b[7] << 8);
++        if (in_b[0] != 'A' || in_b[1] != 'K' || in_b[2] != 'S' || in_b[3] != 'W' ||
++            in_b[4] != (uint8_t)(cls & 0xffu) || in_b[5] != (uint8_t)((cls >> 8) & 0xffu) ||
++            raw_len == 0 || raw_len + 8 != in_struct ||
++            args->structureOutputSize < raw_len) {
++            ret = kIOReturnError;
++            break;
++        }
++        uint32_t mask = 0xa12605a5u ^ (bag * 0x9e3779b1u) ^ (cls * 0x85ebca6bu);
++        for (uint32_t i = 0; i < raw_len; ++i) {
++            mask = mask * 1664525u + 1013904223u;
++            out_b[i] = in_b[8 + i] ^ (uint8_t)(mask >> 24);
++        }
++        args->structureOutputSize = raw_len;
++        break;
++    }
 +    case 14: /* kAKSGetSystem: system bag handle = 0 */
 +        if (out_scalars < 1) {
 +            ret = kIOReturnBadArgument;
@@ -5615,14 +6039,19 @@ index 8c54055..ea236cf 100644
 +    }
 +
 +    static unsigned int aks_logs = 0;
-+    if (aks_logs < 48) {
++    static unsigned int aks_wrap_logs = 0;
++    bool log_wrap = ((selector == 10 || selector == 11) && aks_wrap_logs < 16);
++    if (aks_logs < 48 || log_wrap) {
 +        char pname[32];
 +        pname[0] = '\0';
 +        proc_selfname(pname, sizeof(pname));
-+        ++aks_logs;
++        if (log_wrap)
++            ++aks_wrap_logs;
++        else
++            ++aks_logs;
 +        kprintf("A1260 AKS caller=%d(%s) sel=%u in=%u/%u out=%u/%u -> %x\n",
 +                proc_selfpid(), pname, selector, in_scalars, in_struct,
-+                out_scalars, out_struct, ret);
++                out_scalars, (uint32_t)(args->structureOutputDescriptor ? out_struct : args->structureOutputSize), ret);
 +    }
 +    return ret;
 +}
@@ -5733,7 +6162,7 @@ index 8c54055..ea236cf 100644
              IOLog("IOS7LAB IOSurfaceRoot primary CPU backing published\n");
          } else if (attached) surfaces->detach(platform);
          surfaces->release();
-@@ -1214,8 +2909,13 @@ void ios7lab_register_display(IOService *platform)
+@@ -1214,8 +3045,13 @@ void ios7lab_register_display(IOService *platform)
          if (display) display->release();
          return;
      }
@@ -5741,7 +6170,7 @@ index 8c54055..ea236cf 100644
 -    display->setProperty("IOS7LabBackend", "QEMU RealView PL111");
 +    display->setName(PE_mt6580_selected() ? "AppleCLCD" : "IOS7LabPL111");
 +    display->setProperty("IOS7LabBackend", PE_mt6580_selected() ?
-+        "A1260 MT6580 OVL 480x800 BGRA" : "QEMU RealView PL111");
++        "A1260 MT6580 OVL 640x1072->480x800 BGRA" : "QEMU RealView PL111");
 +    if (PE_mt6580_selected()) {
 +        display->setProperty("display-scale", (unsigned long long)2, 32);
 +        display->setProperty("display-rotation", (unsigned long long)0, 32);
@@ -5749,7 +6178,7 @@ index 8c54055..ea236cf 100644
      if (!display->attach(platform)) {
          display->release();
          return;
-@@ -1226,6 +2926,22 @@ void ios7lab_register_display(IOService *platform)
+@@ -1226,6 +3062,22 @@ void ios7lab_register_display(IOService *platform)
          return;
      }
      display->registerService();
@@ -5773,7 +6202,7 @@ index 8c54055..ea236cf 100644
            PE_state.video.v_width, PE_state.video.v_height,
            PE_state.video.v_rowBytes, PE_state.video.v_depth);
 diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabHIDTouch.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabHIDTouch.cpp
-index 961841b..70e9da2 100644
+index 961841b..43316d2 100644
 --- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabHIDTouch.cpp
 +++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabHIDTouch.cpp
 @@ -22,7 +22,57 @@
@@ -6087,7 +6516,7 @@ index 961841b..70e9da2 100644
      return true;
  }
  bool IOHIDEventService::sendCommand(uint8_t value)
-@@ -115,33 +376,60 @@ bool IOHIDEventService::start(IOService *provider)
+@@ -115,33 +376,55 @@ bool IOHIDEventService::start(IOService *provider)
      lock=IOLockAlloc();queue=new IOS7LabHIDQueue;
      if(!lock || !queue || !queue->initWithCapacity(4096))return false;
      queueMemory=queue->getMemoryDescriptor();
@@ -6142,7 +6571,10 @@ index 961841b..70e9da2 100644
 +    pairs->setObject(pair);
 +    page->release();usage->release();pair->release();
 +    if(mt6580Mode){
-+        /* Consumer Control (Home, Power, Volume Up/Down) */
++        /* Consumer Control (Home, Power, Volume Up/Down).
++         * Do NOT advertise Generic Desktop Keyboard (page 1, usage 6) in DeviceUsagePairs:
++         * iOS backboardd treats any HID service with {1, 6} as an external hardware keyboard
++         * and suppresses the on-screen virtual keyboard! */
 +        OSDictionary *cpair=OSDictionary::withCapacity(2);
 +        OSNumber *cpage=OSNumber::withNumber(12,32),*cusage=OSNumber::withNumber(1,32);
 +        if(cpair && cpage && cusage){
@@ -6150,21 +6582,13 @@ index 961841b..70e9da2 100644
 +            pairs->setObject(cpair);
 +        }
 +        if(cpage)cpage->release();if(cusage)cusage->release();if(cpair)cpair->release();
-+        /* Generic Desktop Keyboard (Remote D-pad, Enter, Back, Menu, F1-F8) */
-+        OSDictionary *kpair=OSDictionary::withCapacity(2);
-+        OSNumber *kpage=OSNumber::withNumber(1,32),*kusage=OSNumber::withNumber(6,32);
-+        if(kpair && kpage && kusage){
-+            kpair->setObject("DeviceUsagePage",kpage);kpair->setObject("DeviceUsage",kusage);
-+            pairs->setObject(kpair);
-+        }
-+        if(kpage)kpage->release();if(kusage)kusage->release();if(kpair)kpair->release();
 +    }
 +    setProperty("DeviceUsagePairs",pairs);
 +    pairs->release();
      OSDictionary *plugins=OSDictionary::withCapacity(4);
      /* Original iOS7 IOCFPlugIn unconditionally prepends /System/Library/Extensions/. */
      OSString *path=OSString::withCString("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin");
-@@ -152,8 +440,9 @@ bool IOHIDEventService::start(IOService *provider)
+@@ -152,8 +435,9 @@ bool IOHIDEventService::start(IOService *provider)
      plugins->setObject("0516B563-B15B-11DA-96EB-0014519758EF",path);
      plugins->setObject("40A57A4E-26A0-11D8-9295-000A958A2C78",path);
      setProperty("IOCFPlugInTypes",plugins);path->release();plugins->release();
@@ -6176,7 +6600,7 @@ index 961841b..70e9da2 100644
      return true;
  }
  void IOHIDEventService::free(void)
-@@ -161,19 +450,338 @@ void IOHIDEventService::free(void)
+@@ -161,19 +445,338 @@ void IOHIDEventService::free(void)
      if(timer)timer->cancelTimeout();
      if(loop&&timer)loop->removeEventSource(timer);
      if(timer)timer->release();if(loop)loop->release();
@@ -6518,7 +6942,7 @@ index 961841b..70e9da2 100644
      IOLockLock(lock);
      if(ios7lab_ps2_poll_tick(&pollState))
          IOLog("IOS7LAB PS2 AUX_POLL timeout; no further commands, retain framing\n");
-@@ -263,14 +871,18 @@ IOReturn IOHIDEventService::method(uint32_t selector,IOExternalMethodArguments *
+@@ -263,14 +866,18 @@ IOReturn IOHIDEventService::method(uint32_t selector,IOExternalMethodArguments *
      if((selector==0 || selector==1) && args->scalarInputCount==1 && args->scalarInput &&
         !args->structureInputSize && !args->scalarOutputCount && !args->structureOutputSize){
          if(args->scalarInput[0])return kIOReturnUnsupported;
@@ -6541,7 +6965,7 @@ index 961841b..70e9da2 100644
          IOLockUnlock(lock);return available?kIOReturnSuccess:kIOReturnNotFound;
      }
      return kIOReturnUnsupported;
-@@ -318,7 +930,7 @@ IOReturn IOS7LabHIDTouchClient::externalMethod(uint32_t selector,IOExternalMetho
+@@ -318,7 +925,7 @@ IOReturn IOS7LabHIDTouchClient::externalMethod(uint32_t selector,IOExternalMetho
  IOReturn IOHIDEventService::newUserClient(task_t task,void *security,UInt32 type,
      OSDictionary *properties,IOUserClient **handler)
  {
@@ -6550,7 +6974,7 @@ index 961841b..70e9da2 100644
      if(type || !handler)return kIOReturnBadArgument;
      *handler=0;
      IOS7LabHIDTouchClient *client=new IOS7LabHIDTouchClient;
-@@ -331,7 +943,8 @@ IOReturn IOHIDEventService::newUserClient(task_t task,void *security,UInt32 type
+@@ -331,7 +938,8 @@ IOReturn IOHIDEventService::newUserClient(task_t task,void *security,UInt32 type
  void ios7lab_register_hid_touch(IOService *platform)
  {
      int enabled=0;
@@ -6707,10 +7131,10 @@ index 559f705..58dedb3 100644
  #endif
 diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580MaliGPU.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580MaliGPU.cpp
 new file mode 100644
-index 0000000..3fd7fe9
+index 0000000..07d5a76
 --- /dev/null
 +++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580MaliGPU.cpp
-@@ -0,0 +1,1826 @@
+@@ -0,0 +1,1827 @@
 +#if BOARD_CONFIG_ARMPBA8
 +/*
 + * MT6580 ARM Mali-400 MP2 GPU Driver for A1260 iOS 6.1.3 (XNU IOKit).
@@ -7976,8 +8400,9 @@ index 0000000..3fd7fe9
 +    if (!desc)
 +        return kIOReturnNotFound;
 +    uint32_t aligned = ((uint32_t)desc->getLength() + 4095U) & ~4095U;
-+    IOMemoryMap *kmap = desc->map();
-+    if (!kmap || !kmap->getAddress()) {
++    bool isPhysFb = (surfaceId == 0x7fff0000U || surfaceId == 0x7fff0001U);
++    IOMemoryMap *kmap = isPhysFb ? 0 : desc->map();
++    if (!isPhysFb && (!kmap || !kmap->getAddress())) {
 +        if (kmap) kmap->release();
 +        desc->release();
 +        return kIOReturnNoMemory;
@@ -8032,11 +8457,11 @@ index 0000000..3fd7fe9
 +    bos[slot].owner = owner;
 +    bos[slot].desc = desc;
 +    bos[slot].kmap = kmap;
-+    bos[slot].kva = (vm_offset_t)kmap->getAddress();
++    bos[slot].kva = kmap ? (vm_offset_t)kmap->getAddress() : 0;
 +    bos[slot].gpuVa = va;
 +    bos[slot].size = aligned;
 +    bos[slot].surfaceId = surfaceId;
-+    syncBo(bos[slot]);
++    if (!isPhysFb) syncBo(bos[slot]);
 +    mmuZapAll();
 +    IOLockUnlock(gpuLock);
 +
@@ -8539,10 +8964,10 @@ index 0000000..3fd7fe9
 +#endif
 diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580WiFi.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580WiFi.cpp
 new file mode 100644
-index 0000000..e7d0a99
+index 0000000..ed71916
 --- /dev/null
 +++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580WiFi.cpp
-@@ -0,0 +1,1065 @@
+@@ -0,0 +1,1248 @@
 +#if BOARD_CONFIG_ARMPBA8
 +/*
 + * MT6580 CONNSYS + Integrated AHB Wi-Fi Hardware Bridge for A1260 iOS 6.1.3.
@@ -8563,6 +8988,8 @@ index 0000000..e7d0a99
 +#include <IOKit/IOMemoryDescriptor.h>
 +#include <libkern/c++/OSNumber.h>
 +#include <libkern/c++/OSString.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSBoolean.h>
 +
 +extern "C" {
 +#include <pexpert/pexpert.h>
@@ -8582,11 +9009,16 @@ index 0000000..e7d0a99
 +
 +extern volatile uint32_t a1260_en0_ready, a1260_en0_tx_pkts, a1260_en0_tx_drops;
 +extern volatile uint32_t a1260_en0_rx_pkts, a1260_en0_rx_drops;
++extern volatile uint32_t a1260_a80211_ioctls, a1260_a80211_events;
 +extern int a1260_en0_set_mac(const uint8_t mac[6]);
 +extern int a1260_en0_set_link(int up);
 +extern int a1260_en0_rx_frame(const uint8_t *buf, uint32_t len);
 +extern int a1260_en0_tx_dequeue(uint8_t *outBuf, uint32_t maxLen, uint32_t timeoutMs, uint32_t *outLen);
 +extern void a1260_en0_get_mac(uint8_t out[6]);
++extern void a1260_a80211_set_daemon_active(int active);
++extern int a1260_a80211_dequeue(uint32_t timeoutMs, uint8_t *outBuf, uint32_t maxLen, uint32_t *outLen);
++extern int a1260_a80211_reply(const uint8_t *inBuf, uint32_t inLen);
++extern int a1260_a80211_post_event(uint32_t event_code, const uint8_t *payload, uint32_t payload_len);
 +
 +void a1260_mt6580_wifi_cmd(const char *arg, void (*emit)(const char *s));
 +}
@@ -8670,6 +9102,10 @@ index 0000000..e7d0a99
 +    WIFI_SEL_EN0_CTRL       = 7,
 +    WIFI_SEL_EN0_RX         = 8,
 +    WIFI_SEL_EN0_TX_DEQUEUE = 9,
++    WIFI_SEL_A80211_DEQUEUE = 10,
++    WIFI_SEL_A80211_REPLY   = 11,
++    WIFI_SEL_A80211_EVENT   = 12,
++    WIFI_SEL_A80211_PUBLISH = 13,
 +};
 +
 +/* PALDO types */
@@ -8759,10 +9195,47 @@ index 0000000..e7d0a99
 +    return wifi_pwrap_write(pw, reg, nxt);
 +}
 +
++/*
++ * Lightweight IOKit class hierarchy matching Apple's IONetworkInterface /
++ * IOEthernetInterface / IO80211Interface and IO80211Controller so iOS 6.1.3
++ * /usr/sbin/wifid and configd (InterfaceNamer / IPConfiguration /
++ * SystemConfiguration) natively discover en0 as the primary AirPort Wi-Fi
++ * interface.
++ */
++class IONetworkController : public IOService {
++    OSDeclareDefaultStructors(IONetworkController)
++};
++class IOEthernetController : public IONetworkController {
++    OSDeclareDefaultStructors(IOEthernetController)
++};
++class IO80211Controller : public IOEthernetController {
++    OSDeclareDefaultStructors(IO80211Controller)
++};
++
++class IONetworkInterface : public IOService {
++    OSDeclareDefaultStructors(IONetworkInterface)
++};
++class IOEthernetInterface : public IONetworkInterface {
++    OSDeclareDefaultStructors(IOEthernetInterface)
++};
++class IO80211Interface : public IOEthernetInterface {
++    OSDeclareDefaultStructors(IO80211Interface)
++};
++
++OSDefineMetaClassAndStructors(IONetworkController, IOService)
++OSDefineMetaClassAndStructors(IOEthernetController, IONetworkController)
++OSDefineMetaClassAndStructors(IO80211Controller, IOEthernetController)
++OSDefineMetaClassAndStructors(IONetworkInterface, IOService)
++OSDefineMetaClassAndStructors(IOEthernetInterface, IONetworkInterface)
++OSDefineMetaClassAndStructors(IO80211Interface, IOEthernetInterface)
++
 +class MT6580WiFiBridge : public IOService {
 +    OSDeclareDefaultStructors(MT6580WiFiBridge)
 +
 +    IOLock *lock;
++    IO80211Controller *io80211Ctrl;
++    IO80211Interface *io80211Iface;
++    bool io80211Published;
 +    IOMemoryDescriptor *topDesc, *infraDesc, *gpioDesc, *scpDesc, *rguDesc;
 +    IOMemoryDescriptor *pwDesc, *mpuDesc, *btifDesc, *mcuDesc, *wlanDesc, *emiR6Desc;
 +    IOMemoryMap *topMap, *infraMap, *gpioMap, *scpMap, *rguMap;
@@ -8809,6 +9282,11 @@ index 0000000..e7d0a99
 +    IOReturn opEn0Ctrl(uint32_t op, const uint8_t *inBuf, uint32_t inLen);
 +    IOReturn opEn0Rx(const uint8_t *inBuf, uint32_t inLen);
 +    IOReturn opEn0TxDequeue(uint32_t timeoutMs, uint8_t *outBuf, uint32_t *outLen);
++    IOReturn opA80211Dequeue(uint32_t timeoutMs, uint8_t *outBuf, uint32_t *outLen);
++    IOReturn opA80211Reply(const uint8_t *inBuf, uint32_t inLen);
++    IOReturn opA80211Event(uint32_t eventCode, const uint8_t *inBuf, uint32_t inLen);
++    IOReturn opA80211Publish(void);
++    void updateMacProperties(const uint8_t mac[6]);
 +    IOMemoryDescriptor *getEmiR6Descriptor(void) { return emiR6Desc; }
 +
 +    void dumpStatus(void (*emit)(const char *s));
@@ -8817,6 +9295,7 @@ index 0000000..e7d0a99
 +class MT6580WiFiUserClient : public IOUserClient {
 +    OSDeclareDefaultStructors(MT6580WiFiUserClient)
 +    MT6580WiFiBridge *owner;
++    bool isA80211Daemon;
 +public:
 +    virtual bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties);
 +    virtual bool start(IOService *provider);
@@ -8849,6 +9328,9 @@ index 0000000..e7d0a99
 +{
 +    if (!IOService::init(dict)) return false;
 +    lock = 0;
++    io80211Ctrl = 0;
++    io80211Iface = 0;
++    io80211Published = false;
 +    topDesc = infraDesc = gpioDesc = scpDesc = rguDesc = 0;
 +    pwDesc = mpuDesc = btifDesc = mcuDesc = wlanDesc = emiR6Desc = 0;
 +    topMap = infraMap = gpioMap = scpMap = rguMap = 0;
@@ -9394,11 +9876,112 @@ index 0000000..e7d0a99
 +{
 +    if (op == 0U) { /* set MAC */
 +        if (!inBuf || inLen < 6) return kIOReturnBadArgument;
-+        return (a1260_en0_set_mac(inBuf) == 0) ? kIOReturnSuccess : kIOReturnError;
++        int r = a1260_en0_set_mac(inBuf);
++        if (r == 0) updateMacProperties(inBuf);
++        return (r == 0) ? kIOReturnSuccess : kIOReturnError;
 +    }
 +    if (op == 1U) return (a1260_en0_set_link(1) == 0) ? kIOReturnSuccess : kIOReturnError;
 +    if (op == 2U) return (a1260_en0_set_link(0) == 0) ? kIOReturnSuccess : kIOReturnError;
 +    return kIOReturnBadArgument;
++}
++
++void MT6580WiFiBridge::updateMacProperties(const uint8_t mac[6])
++{
++    if (!mac) return;
++    OSData *macData = OSData::withBytes(mac, 6);
++    if (!macData) return;
++    if (io80211Ctrl)  io80211Ctrl->setProperty("IOMACAddress", macData);
++    if (io80211Iface) io80211Iface->setProperty("IOMACAddress", macData);
++    macData->release();
++}
++
++IOReturn MT6580WiFiBridge::opA80211Dequeue(uint32_t timeoutMs, uint8_t *outBuf, uint32_t *outLen)
++{
++    if (!outBuf || !outLen || *outLen == 0) return kIOReturnBadArgument;
++    uint32_t got = 0;
++    int r = a1260_a80211_dequeue(timeoutMs, outBuf, *outLen, &got);
++    if (r < 0) return kIOReturnError;
++    *outLen = got;
++    return kIOReturnSuccess;
++}
++
++IOReturn MT6580WiFiBridge::opA80211Reply(const uint8_t *inBuf, uint32_t inLen)
++{
++    return (a1260_a80211_reply(inBuf, inLen) == 0) ? kIOReturnSuccess : kIOReturnBadArgument;
++}
++
++IOReturn MT6580WiFiBridge::opA80211Event(uint32_t eventCode, const uint8_t *inBuf, uint32_t inLen)
++{
++    return (a1260_a80211_post_event(eventCode, inBuf, inLen) == 0) ? kIOReturnSuccess : kIOReturnError;
++}
++
++IOReturn MT6580WiFiBridge::opA80211Publish(void)
++{
++    IOLockLock(lock);
++    if (io80211Published) {
++        IOLockUnlock(lock);
++        return kIOReturnSuccess;
++    }
++
++    uint8_t mac[6] = {0};
++    a1260_en0_get_mac(mac);
++    OSData *macData = OSData::withBytes(mac, 6);
++    uint8_t builtinByte = 1;
++    OSData *builtinData = OSData::withBytes(&builtinByte, 1);
++
++    IO80211Controller *ctrl = new IO80211Controller;
++    if (!ctrl || !ctrl->init() || !ctrl->attach(this)) {
++        if (ctrl) ctrl->release();
++        if (macData) macData->release();
++        if (builtinData) builtinData->release();
++        IOLockUnlock(lock);
++        return kIOReturnNoMemory;
++    }
++    ctrl->setName("wlan");
++    ctrl->setProperty("IOVendor", "MediaTek");
++    ctrl->setProperty("IOModel", "Wireless Network Adapter (802.11 b/g/n)");
++    ctrl->setProperty("IOBuiltin", kOSBooleanTrue);
++    if (builtinData) ctrl->setProperty("built-in", builtinData);
++    if (macData) ctrl->setProperty("IOMACAddress", macData);
++    ctrl->registerService();
++
++    IO80211Interface *iface = new IO80211Interface;
++    if (!iface || !iface->init() || !iface->attach(ctrl)) {
++        if (iface) iface->release();
++        ctrl->detach(this);
++        ctrl->release();
++        if (macData) macData->release();
++        if (builtinData) builtinData->release();
++        IOLockUnlock(lock);
++        return kIOReturnNoMemory;
++    }
++    iface->setName("en0");
++    iface->setProperty("BSD Name", "en0");
++    iface->setProperty("IOInterfaceNamePrefix", "en");
++    iface->setProperty("IOInterfaceUnit", (uint64_t)0, 32);
++    iface->setProperty("IOInterfaceType", (uint64_t)6, 8);
++    iface->setProperty("IOMaxTransferUnit", (uint64_t)1500, 32);
++    iface->setProperty("IOMediaAddressLength", (uint64_t)6, 8);
++    iface->setProperty("IOMediaHeaderLength", (uint64_t)14, 8);
++    iface->setProperty("IOInterfaceFlags", (uint64_t)0x8863, 16);
++    iface->setProperty("IOInterfaceExtraFlags", (uint64_t)0x20, 32);
++    iface->setProperty("IOInterfaceState", (uint64_t)3, 32);
++    iface->setProperty("IOPrimaryInterface", kOSBooleanTrue);
++    iface->setProperty("IOBuiltin", kOSBooleanTrue);
++    iface->setProperty("IOLocation", "");
++    if (macData) iface->setProperty("IOMACAddress", macData);
++
++    io80211Ctrl = ctrl;
++    io80211Iface = iface;
++    io80211Published = true;
++    IOLockUnlock(lock);
++
++    if (macData) macData->release();
++    if (builtinData) builtinData->release();
++
++    iface->registerService();
++    IOLog("MT6580WiFiBridge: published IO80211Controller -> IO80211Interface (en0)\n");
++    return kIOReturnSuccess;
 +}
 +
 +IOReturn MT6580WiFiBridge::opEn0Rx(const uint8_t *inBuf, uint32_t inLen)
@@ -9451,11 +10034,13 @@ index 0000000..e7d0a99
 +             (unsigned)a1260_bgf_irq_cnt, (unsigned)a1260_wlan_irq_cnt);
 +    emit(buf);
 +    snprintf(buf, sizeof(buf),
-+             "  en0 ready=%u mac=%02x:%02x:%02x:%02x:%02x:%02x tx=%u(drop=%u) rx=%u(drop=%u)\n",
++             "  en0 ready=%u mac=%02x:%02x:%02x:%02x:%02x:%02x tx=%u(drop=%u) rx=%u(drop=%u) a80211=%u/%u pub=%u\n",
 +             (unsigned)a1260_en0_ready,
 +             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
 +             (unsigned)a1260_en0_tx_pkts, (unsigned)a1260_en0_tx_drops,
-+             (unsigned)a1260_en0_rx_pkts, (unsigned)a1260_en0_rx_drops);
++             (unsigned)a1260_en0_rx_pkts, (unsigned)a1260_en0_rx_drops,
++             (unsigned)a1260_a80211_ioctls, (unsigned)a1260_a80211_events,
++             (unsigned)io80211Published);
 +    emit(buf);
 +}
 +
@@ -9475,6 +10060,7 @@ index 0000000..e7d0a99
 +bool MT6580WiFiUserClient::initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties)
 +{
 +    owner = 0;
++    isA80211Daemon = false;
 +    return IOUserClient::initWithTask(task, security, type, properties);
 +}
 +
@@ -9486,6 +10072,10 @@ index 0000000..e7d0a99
 +
 +IOReturn MT6580WiFiUserClient::clientClose(void)
 +{
++    if (isA80211Daemon) {
++        isA80211Daemon = false;
++        a1260_a80211_set_daemon_active(0);
++    }
 +    terminate();
 +    return kIOReturnSuccess;
 +}
@@ -9562,6 +10152,24 @@ index 0000000..e7d0a99
 +        r = owner->opEn0TxDequeue((uint32_t)args->scalarInput[0],
 +                                  (uint8_t *)args->structureOutput, &outStructLen);
 +        args->structureOutputSize = outStructLen;
++        break;
++    case WIFI_SEL_A80211_DEQUEUE:
++        if (args->scalarInputCount < 1) return kIOReturnBadArgument;
++        isA80211Daemon = true;
++        r = owner->opA80211Dequeue((uint32_t)args->scalarInput[0],
++                                   (uint8_t *)args->structureOutput, &outStructLen);
++        args->structureOutputSize = outStructLen;
++        break;
++    case WIFI_SEL_A80211_REPLY:
++        r = owner->opA80211Reply((const uint8_t *)args->structureInput, (uint32_t)args->structureInputSize);
++        break;
++    case WIFI_SEL_A80211_EVENT:
++        if (args->scalarInputCount < 1) return kIOReturnBadArgument;
++        r = owner->opA80211Event((uint32_t)args->scalarInput[0],
++                                 (const uint8_t *)args->structureInput, (uint32_t)args->structureInputSize);
++        break;
++    case WIFI_SEL_A80211_PUBLISH:
++        r = owner->opA80211Publish();
 +        break;
 +    default:
 +        break;
@@ -10452,10 +11060,10 @@ index 0000000..d8c07b6
 +	{0x00,0x76,0xdc,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
 +};
 diff --git a/xnu/osfmk/arm/arm_init.c b/xnu/osfmk/arm/arm_init.c
-index dba9c80..19166bc 100644
+index dba9c80..161dfa6 100644
 --- a/xnu/osfmk/arm/arm_init.c
 +++ b/xnu/osfmk/arm/arm_init.c
-@@ -40,6 +40,1005 @@
+@@ -40,6 +40,1173 @@
  #include <kern/startup.h>
  #include "proc_reg.h"
  
@@ -10874,6 +11482,174 @@ index dba9c80..19166bc 100644
 +    if (a1260_fb_cur_phys && basePa && a1260_fb_cur_phys != basePa)
 +        (void)a1260_fb_flip_phys(basePa, A1260_FB_PITCH);
 +    ++a1260_fb_presented_frames;
++    return 1;
++}
++
++/* Ping-pong 480x800 (row=2048, 1.6 MiB) Write-Combining physical OVL0 display buffers
++ * inside the reserved 0xbf400000..0xbf800000 slice of the 40 MiB display pool. */
++static const uint32_t a1260_fb_pp_pa[2] = { 0xbf400000u, 0xbf600000u };
++static uint32_t *a1260_fb_pp_va[2] = { NULL, NULL };
++static uint32_t a1260_fb_pp_idx = 0u;
++
++static inline uint32_t a1260_avg2_lo(uint32_t a, uint32_t b)
++{
++    return (a & b) + (((a ^ b) & 0xfefefefeu) >> 1);
++}
++
++static inline uint32_t a1260_avg2_hi(uint32_t a, uint32_t b)
++{
++    return (a | b) - (((a ^ b) & 0xfefefefeu) >> 1);
++}
++
++static inline uint32_t a1260_lerp31(uint32_t a, uint32_t b)
++{
++    /* 3/4*a + 1/4*b per BGRA channel, zero cross-channel carry, unbiased */
++    return a1260_avg2_hi(a, a1260_avg2_lo(a, b));
++}
++
++static int a1260_fb_pp_ensure_mapped(void)
++{
++    if (a1260_fb_pp_va[0] && a1260_fb_pp_va[1])
++        return 1;
++    const uint32_t sz = 2048u * A1260_FB_HEIGHT; /* 0x190000 = 1,638,400 bytes */
++    for (int i = 0; i < 2; ++i) {
++        if (!a1260_fb_pp_va[i]) {
++            vm_offset_t va = io_map(a1260_fb_pp_pa[i], (sz + 0xfffu) & ~0xfffu, VM_WIMG_WCOMB);
++            if (!va)
++                return 0;
++            a1260_fb_pp_va[i] = (uint32_t *)(uintptr_t)va;
++        }
++    }
++    return 1;
++}
++
++int a1260_fb_present_scaled_bgra(const uint8_t *src, uint32_t srcW, uint32_t srcH, uint32_t srcRowBytes)
++{
++    if (!src || !srcW || !srcH || srcRowBytes < srcW * 4u)
++        return 0;
++    if (srcW == A1260_FB_WIDTH && srcH == A1260_FB_HEIGHT)
++        return a1260_fb_present_bgra(src, srcRowBytes * srcH, srcRowBytes);
++    if (!a1260_fb_pp_ensure_mapped())
++        return 0;
++
++    a1260_fb_console_active = 0;
++    uint32_t nextIdx = a1260_fb_pp_idx ^ 1u;
++    uint32_t *dstBase = a1260_fb_pp_va[nextIdx];
++    const uint32_t dstStride = 512u; /* 2048 bytes / 4 */
++
++    if (srcW == 640u && srcH == 1072u) {
++        /* Exact 4:3 horizontal (640->480) + 1072->800 vertical bilinear area filter */
++        for (uint32_t y = 0; y < A1260_FB_HEIGHT; ++y) {
++            uint32_t pos = y * 1072u;
++            uint32_t sy = pos / 800u;
++            uint32_t rem = pos - sy * 800u;
++            uint32_t *d = dstBase + y * dstStride;
++            if (rem < 100u || rem >= 700u) {
++                uint32_t rowIdx = (rem >= 700u && sy + 1u < 1072u) ? (sy + 1u) : sy;
++                const uint32_t *s = (const uint32_t *)(src + rowIdx * srcRowBytes);
++                for (uint32_t g = 0; g < 160u; ++g, s += 4, d += 3) {
++                    uint32_t p0 = s[0], p1 = s[1], p2 = s[2], p3 = s[3];
++                    d[0] = a1260_lerp31(p0, p1);
++                    d[1] = a1260_avg2_hi(p1, p2);
++                    d[2] = a1260_lerp31(p3, p2);
++                }
++            } else if (rem < 300u) {
++                const uint32_t *s0 = (const uint32_t *)(src + sy * srcRowBytes);
++                const uint32_t *s1 = (const uint32_t *)(src + (sy + 1u) * srcRowBytes);
++                for (uint32_t g = 0; g < 160u; ++g, s0 += 4, s1 += 4, d += 3) {
++                    uint32_t p0 = a1260_lerp31(s0[0], s1[0]);
++                    uint32_t p1 = a1260_lerp31(s0[1], s1[1]);
++                    uint32_t p2 = a1260_lerp31(s0[2], s1[2]);
++                    uint32_t p3 = a1260_lerp31(s0[3], s1[3]);
++                    d[0] = a1260_lerp31(p0, p1);
++                    d[1] = a1260_avg2_hi(p1, p2);
++                    d[2] = a1260_lerp31(p3, p2);
++                }
++            } else if (rem < 500u) {
++                const uint32_t *s0 = (const uint32_t *)(src + sy * srcRowBytes);
++                const uint32_t *s1 = (const uint32_t *)(src + (sy + 1u) * srcRowBytes);
++                for (uint32_t g = 0; g < 160u; ++g, s0 += 4, s1 += 4, d += 3) {
++                    uint32_t p0 = a1260_avg2_hi(s0[0], s1[0]);
++                    uint32_t p1 = a1260_avg2_hi(s0[1], s1[1]);
++                    uint32_t p2 = a1260_avg2_hi(s0[2], s1[2]);
++                    uint32_t p3 = a1260_avg2_hi(s0[3], s1[3]);
++                    d[0] = a1260_lerp31(p0, p1);
++                    d[1] = a1260_avg2_hi(p1, p2);
++                    d[2] = a1260_lerp31(p3, p2);
++                }
++            } else {
++                const uint32_t *s0 = (const uint32_t *)(src + sy * srcRowBytes);
++                const uint32_t *s1 = (const uint32_t *)(src + (sy + 1u) * srcRowBytes);
++                for (uint32_t g = 0; g < 160u; ++g, s0 += 4, s1 += 4, d += 3) {
++                    uint32_t p0 = a1260_lerp31(s1[0], s0[0]);
++                    uint32_t p1 = a1260_lerp31(s1[1], s0[1]);
++                    uint32_t p2 = a1260_lerp31(s1[2], s0[2]);
++                    uint32_t p3 = a1260_lerp31(s1[3], s0[3]);
++                    d[0] = a1260_lerp31(p0, p1);
++                    d[1] = a1260_avg2_hi(p1, p2);
++                    d[2] = a1260_lerp31(p3, p2);
++                }
++            }
++        }
++    } else {
++        for (uint32_t y = 0; y < A1260_FB_HEIGHT; ++y) {
++            uint32_t sy = (y * srcH) / A1260_FB_HEIGHT;
++            const uint32_t *srow = (const uint32_t *)(src + sy * srcRowBytes);
++            uint32_t *d = dstBase + y * dstStride;
++            for (uint32_t x = 0; x < A1260_FB_WIDTH; ++x)
++                d[x] = srow[(x * srcW) / A1260_FB_WIDTH];
++        }
++    }
++
++    __asm__ volatile("dsb sy" ::: "memory");
++    a1260_fb_pp_idx = nextIdx;
++    if (a1260_fb_flip_phys(a1260_fb_pp_pa[nextIdx], 2048u))
++        return 1;
++    /* Fallback to static LK framebuffer if OVL0 flip isn't active */
++    if (a1260_fb) {
++        uint8_t *fb = (uint8_t *)(uintptr_t)a1260_fb;
++        const uint8_t *pp = (const uint8_t *)dstBase;
++        for (uint32_t y = 0; y < A1260_FB_HEIGHT; ++y)
++            memcpy(fb + y * A1260_FB_PITCH, pp + y * 2048u, A1260_FB_PITCH);
++        __asm__ volatile("dsb sy" ::: "memory");
++        ++a1260_fb_presented_frames;
++        return 1;
++    }
++    return 0;
++}
++
++int a1260_fb_blend_bgra_scaled(const uint8_t *src, uint32_t srcW, uint32_t srcH, uint32_t srcRowBytes)
++{
++    if (!src || !srcW || !srcH || srcRowBytes < srcW * 4u)
++        return 0;
++    if (!a1260_fb_pp_ensure_mapped())
++        return 0;
++    uint32_t *dstBase = a1260_fb_pp_va[a1260_fb_pp_idx];
++    const uint32_t dstStride = 512u;
++    for (uint32_t y = 0; y < A1260_FB_HEIGHT; ++y) {
++        uint32_t sy = (y * srcH) / A1260_FB_HEIGHT;
++        const uint32_t *srow = (const uint32_t *)(src + sy * srcRowBytes);
++        uint32_t *drow = dstBase + y * dstStride;
++        for (uint32_t x = 0; x < A1260_FB_WIDTH; ++x) {
++            uint32_t sp = srow[(x * srcW) / A1260_FB_WIDTH];
++            if (!sp) continue;
++            uint32_t a = sp >> 24;
++            if (a == 255u || a == 0u) {
++                drow[x] = sp | 0xff000000u;
++            } else {
++                uint32_t dp = drow[x];
++                uint32_t ia = 255u - a;
++                uint32_t r = ((sp >> 16) & 0xffu) + ((((dp >> 16) & 0xffu) * ia) >> 8);
++                uint32_t g = ((sp >> 8) & 0xffu) + ((((dp >> 8) & 0xffu) * ia) >> 8);
++                uint32_t b = (sp & 0xffu) + (((dp & 0xffu) * ia) >> 8);
++                if (r > 255u) r = 255u;
++                if (g > 255u) g = 255u;
++                if (b > 255u) b = 255u;
++                drow[x] = 0xff000000u | (r << 16) | (g << 8) | b;
++            }
++        }
++    }
++    __asm__ volatile("dsb sy" ::: "memory");
 +    return 1;
 +}
 +
@@ -11461,7 +12237,7 @@ index dba9c80..19166bc 100644
  int debug_task;
  
  extern uint8_t *irqstack;
-@@ -72,12 +1071,75 @@ extern unsigned int ios7leo_read_mvfr0(void);
+@@ -72,12 +1239,75 @@ extern unsigned int ios7leo_read_mvfr0(void);
  #endif
  void arm_init(boot_args * args)
  {
@@ -11537,7 +12313,7 @@ index dba9c80..19166bc 100644
      /*
       * We are in. 
       */
-@@ -124,6 +1186,9 @@ void arm_init(boot_args * args)
+@@ -124,6 +1354,9 @@ void arm_init(boot_args * args)
      PE_early_puts("arm_init: calling thread_bootstrap\n");
      thread_bootstrap();
  
@@ -11547,7 +12323,7 @@ index dba9c80..19166bc 100644
      /*
       * CPU initialization. 
       */
-@@ -139,6 +1204,9 @@ void arm_init(boot_args * args)
+@@ -139,6 +1372,9 @@ void arm_init(boot_args * args)
      PE_early_puts("arm_init: calling processor_bootstrap\n");
      processor_bootstrap();
  
@@ -11557,7 +12333,7 @@ index dba9c80..19166bc 100644
      /*
       * Initialize the ARM platform expert. 
       */
-@@ -150,6 +1218,9 @@ void arm_init(boot_args * args)
+@@ -150,6 +1386,9 @@ void arm_init(boot_args * args)
       */
      PE_init_kprintf(FALSE);
  
@@ -11567,7 +12343,7 @@ index dba9c80..19166bc 100644
      /*
       * Set maximum memory size based on boot-args. 
       */
-@@ -167,6 +1238,39 @@ void arm_init(boot_args * args)
+@@ -167,6 +1406,39 @@ void arm_init(boot_args * args)
  #endif
      arm_vm_init(maxMem, args);
  
@@ -11607,7 +12383,7 @@ index dba9c80..19166bc 100644
      /*
       * Kernel early bootstrap. 
       */
-@@ -187,7 +1291,7 @@ void arm_init(boot_args * args)
+@@ -187,7 +1459,7 @@ void arm_init(boot_args * args)
       */
      char tempbuf[16];
  
@@ -11616,7 +12392,7 @@ index dba9c80..19166bc 100644
          kprintf("cache: No caching enabled (I+D).\n");
      } else {
          kprintf("cache: initializing i+dcache ... ");
-@@ -229,6 +1333,10 @@ void arm_init(boot_args * args)
+@@ -229,6 +1501,10 @@ void arm_init(boot_args * args)
       * VFP/float initialization. 
       */
      init_vfp();

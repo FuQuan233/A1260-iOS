@@ -265,22 +265,20 @@ static int aes_key_unwrap(const uint8_t kek[16], const uint8_t *cipher, size_t n
 }
 
 /* ---------------- WPA2-PSK 4-Way & Group Handshake ---------------- */
-void wpa2_init(wpa2_ctx_t *w,
-               const char *ssid, size_t ssid_len,
-               const char *passphrase,
-               const uint8_t spa[6], const uint8_t aa[6],
-               const uint8_t *rsn_ie, uint8_t rsn_ie_len,
-               wpa2_tx_fn tx_cb, wpa2_set_key_fn set_key_cb, void *cb_ctx)
+void wpa2_init_pmk(wpa2_ctx_t *w,
+                   const uint8_t pmk[32],
+                   const uint8_t spa[6], const uint8_t aa[6],
+                   const uint8_t *rsn_ie, uint8_t rsn_ie_len,
+                   wpa2_tx_fn tx_cb, wpa2_set_key_fn set_key_cb, void *cb_ctx)
 {
     memset(w, 0, sizeof(*w));
-    pbkdf2_sha1(passphrase, (const uint8_t *)ssid, ssid_len, 4096, w->pmk);
+    memcpy(w->pmk, pmk, 32);
     memcpy(w->spa, spa, 6);
     memcpy(w->aa, aa, 6);
     if (rsn_ie && rsn_ie_len > 0 && rsn_ie_len <= sizeof(w->rsn_ie)) {
         memcpy(w->rsn_ie, rsn_ie, rsn_ie_len);
         w->rsn_ie_len = rsn_ie_len;
     } else {
-        /* Default WPA2-PSK CCMP/CCMP RSN IE */
         static const uint8_t def_rsn[22] = {
             0x30, 0x14, 0x01, 0x00,
             0x00, 0x0f, 0xac, 0x04,
@@ -294,6 +292,18 @@ void wpa2_init(wpa2_ctx_t *w,
     w->tx_cb = tx_cb;
     w->set_key_cb = set_key_cb;
     w->cb_ctx = cb_ctx;
+}
+
+void wpa2_init(wpa2_ctx_t *w,
+               const char *ssid, size_t ssid_len,
+               const char *passphrase,
+               const uint8_t spa[6], const uint8_t aa[6],
+               const uint8_t *rsn_ie, uint8_t rsn_ie_len,
+               wpa2_tx_fn tx_cb, wpa2_set_key_fn set_key_cb, void *cb_ctx)
+{
+    uint8_t pmk[32];
+    pbkdf2_sha1(passphrase, (const uint8_t *)ssid, ssid_len, 4096, pmk);
+    wpa2_init_pmk(w, pmk, spa, aa, rsn_ie, rsn_ie_len, tx_cb, set_key_cb, cb_ctx);
 }
 
 static void wpa2_derive_ptk(wpa2_ctx_t *w)

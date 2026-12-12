@@ -521,7 +521,7 @@ bool prepare_darwin_handoff(const struct darwin_video *video, struct darwin_hand
         HANDOFF_BOOT_LINE " rd=md0 ncl=516" PID1_BOOT_ARGS :
         HANDOFF_BOOT_LINE " rd=md0 ncl=516";
 #elif defined(PROBE_EMMC_ROOT)
-    boot_line = HANDOFF_BOOT_LINE " rd=a1260root ncl=2048 keepsyms=1 init=/sbin/launchd a1260_live_log=1 a1260_emmc_root=1 fips_mode=0";
+    boot_line = HANDOFF_BOOT_LINE " rd=a1260root ncl=2048 keepsyms=1 init=/sbin/launchd a1260_live_log=1 a1260_emmc_root=1 fips_mode=0 launchctl_enforce_codesign=0";
 #endif
     if (marker >= XNU_VM_MARKER) {
         args_offset = XNU_VM_ARGS_OFFSET;
