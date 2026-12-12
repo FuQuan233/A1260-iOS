@@ -25,6 +25,18 @@ index b06fe63..62a51c0 100644
  		pf_if.o			\
  		pf_ioctl.o		\
  		pf_norm.o		\
+diff --git a/xnu/bsd/conf/files b/xnu/bsd/conf/files
+index 118244c..ad901ea 100644
+--- a/xnu/bsd/conf/files
++++ b/xnu/bsd/conf/files
+@@ -235,6 +235,7 @@ bsd/net/kpi_protocol.c		optional networking
+ bsd/net/kpi_interfacefilter.c	optional networking
+ bsd/net/net_str_id.c			optional networking
+ bsd/net/if_utun.c          		optional networking
++bsd/net/if_a1260en.c			optional networking
+ bsd/net/if_utun_crypto.c		optional networking
+ bsd/net/if_utun_crypto_ipsec.c		optional networking
+ bsd/net/if_pflog.c			optional pflog
 diff --git a/xnu/bsd/dev/arm/unix_signals.c b/xnu/bsd/dev/arm/unix_signals.c
 index 7c74a98..50c2504 100644
 --- a/xnu/bsd/dev/arm/unix_signals.c
@@ -631,7 +643,7 @@ index 72d840a..97ae79d 100644
          if(error) {
              state->r[0] = error;
 diff --git a/xnu/bsd/kern/bsd_init.c b/xnu/bsd/kern/bsd_init.c
-index 64ccc6b..9d411c0 100644
+index 64ccc6b..7ce3c80 100644
 --- a/xnu/bsd/kern/bsd_init.c
 +++ b/xnu/bsd/kern/bsd_init.c
 @@ -88,6 +88,9 @@
@@ -656,7 +668,17 @@ index 64ccc6b..9d411c0 100644
  #include <mach/host_priv.h>		/* for host_set_exception_ports() */
  #include <kern/host.h>			/* for host_priv_self() */
  #include <vm/vm_kern.h>			/* for kmem_suballoc() */
-@@ -389,6 +397,399 @@ extern void run_bringup_tests(void);
+@@ -189,6 +197,9 @@ void * get_user_regs(thread_t);		/* XXX kludge for <machine/thread.h> */
+ void IOKitInitializeTime(void);		/* XXX */
+ void IOSleep(unsigned int);		/* XXX */
+ void loopattach(void);			/* XXX */
++#if defined(BOARD_CONFIG_ARMPBA8)
++extern void a1260_en0_init(void);
++#endif
+ 
+ const char    copyright[] =
+ "Copyright (c) 1982, 1986, 1989, 1991, 1993\n\t"
+@@ -389,6 +400,399 @@ extern void run_bringup_tests(void);
  
  extern void IOServicePublishResource(const char *, boolean_t);
  
@@ -1056,7 +1078,7 @@ index 64ccc6b..9d411c0 100644
  void
  bsd_init(void)
  {
-@@ -402,7 +803,12 @@ bsd_init(void)
+@@ -402,7 +806,12 @@ bsd_init(void)
  	boolean_t       netboot = FALSE;
  #endif
  
@@ -1070,7 +1092,7 @@ index 64ccc6b..9d411c0 100644
  
  	throttle_init();
  
-@@ -685,6 +1091,9 @@ bsd_init(void)
+@@ -685,6 +1094,9 @@ bsd_init(void)
  	/* Initialize the file systems. */
  	bsd_init_kprintf("calling vfsinit\n");
  	vfsinit();
@@ -1080,7 +1102,17 @@ index 64ccc6b..9d411c0 100644
  
  #if SOCKETS
  	/* Initialize per-CPU cache allocator */
-@@ -852,6 +1261,9 @@ bsd_init(void)
+@@ -826,6 +1238,9 @@ bsd_init(void)
+ 	/* Register the built-in dlil ethernet interface family */
+ 	bsd_init_kprintf("calling ether_family_init\n");
+ 	ether_family_init();
++#if defined(BOARD_CONFIG_ARMPBA8)
++	a1260_en0_init();
++#endif
+ #endif /* ETHER */
+ 
+ #if NETWORKING
+@@ -852,6 +1267,9 @@ bsd_init(void)
  	inittodr(0);
  
  	/* Mount the root file system. */
@@ -1090,7 +1122,7 @@ index 64ccc6b..9d411c0 100644
  	while( TRUE) {
  		int err;
  
-@@ -862,7 +1274,15 @@ bsd_init(void)
+@@ -862,7 +1280,15 @@ bsd_init(void)
  #endif
  
  		bsd_init_kprintf("vfs_mountroot\n");
@@ -1107,7 +1139,7 @@ index 64ccc6b..9d411c0 100644
          printf("Leo boot: vfs_mountroot begin\n");
          err = vfs_mountroot();
          printf("Leo boot: vfs_mountroot returned errno=%d\n", err);
-@@ -918,6 +1338,9 @@ bsd_init(void)
+@@ -918,6 +1344,9 @@ bsd_init(void)
  	(void)vnode_ref(rootvnode);
  	(void)vnode_put(rootvnode);
  	filedesc0.fd_cdir = rootvnode;
@@ -1117,7 +1149,7 @@ index 64ccc6b..9d411c0 100644
  
  #if NFSCLIENT
  	if (netboot) {
-@@ -964,6 +1387,9 @@ bsd_init(void)
+@@ -964,6 +1393,9 @@ bsd_init(void)
  
  	    bsd_init_kprintf("calling devfs_kernel_mount\n");
  	    devfs_kernel_mount(mounthere);
@@ -1127,7 +1159,7 @@ index 64ccc6b..9d411c0 100644
  	}
  #endif /* DEVFS */
  	
-@@ -1008,6 +1434,9 @@ bsdinit_task(void)
+@@ -1008,6 +1440,9 @@ bsdinit_task(void)
  	struct uthread *ut;
  	thread_t thread;
  
@@ -1137,7 +1169,7 @@ index 64ccc6b..9d411c0 100644
  	process_name("init", p);
  
  	ux_handler_init();
-@@ -1027,6 +1456,12 @@ bsdinit_task(void)
+@@ -1027,6 +1462,12 @@ bsdinit_task(void)
  #if CONFIG_MACF
  	mac_cred_label_associate_user(p->p_ucred);
  	mac_task_label_update_cred (p->p_ucred, (struct task *) p->task);
@@ -1940,6 +1972,325 @@ index 0c27a22..d5e8f96 100644
  int 
  fill_procworkqueue(proc_t p, struct proc_workqueueinfo * pwqinfo)
  {
+diff --git a/xnu/bsd/net/if_a1260en.c b/xnu/bsd/net/if_a1260en.c
+new file mode 100644
+index 0000000..7cd904a
+--- /dev/null
++++ b/xnu/bsd/net/if_a1260en.c
+@@ -0,0 +1,313 @@
++/*
++ * Native BSD en0 Ethernet interface for A1260 MT6580 Wi-Fi bridge.
++ *
++ * Exposes a standard APPLE_IF_FAM_ETHERNET (IFT_ETHER) interface named "en0"
++ * directly into XNU's built-in dlil / ether_if_module / IPv4 / ARP / DHCP /
++ * TCP/IP stack, backed by a lock-protected TX ring and RX mbuf injector
++ * controlled by MT6580WiFiBridge (IOKit UserClient).
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/kernel.h>
++#include <sys/malloc.h>
++#include <sys/mbuf.h>
++#include <sys/socket.h>
++#include <sys/sockio.h>
++#include <sys/kpi_mbuf.h>
++
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/clock.h>
++
++#include <net/if.h>
++#include <net/if_dl.h>
++#include <net/if_types.h>
++#include <net/if_media.h>
++#include <net/ethernet.h>
++#include <net/if_ether.h>
++#include <net/kpi_interface.h>
++#include <net/kpi_protocol.h>
++#include <net/ether_if_module.h>
++#include <net/dlil.h>
++
++extern boolean_t PE_mt6580_selected(void);
++
++#define A1260_EN0_TX_SLOTS   64U
++#define A1260_EN0_MAX_FRAME  1600U
++
++struct a1260_en0_tx_slot {
++    uint16_t len;
++    uint8_t  data[A1260_EN0_MAX_FRAME];
++};
++
++static ifnet_t a1260_en0_ifp = NULL;
++static lck_grp_t *a1260_en0_lck_grp = NULL;
++static lck_mtx_t *a1260_en0_lock = NULL;
++static struct a1260_en0_tx_slot *a1260_en0_tx_ring = NULL;
++static volatile uint32_t a1260_en0_tx_head = 0;
++static volatile uint32_t a1260_en0_tx_tail = 0;
++static volatile uint32_t a1260_en0_link_up = 0;
++static uint8_t a1260_en0_mac[ETHER_ADDR_LEN] = { 0x02, 0x65, 0x80, 0xa1, 0x26, 0x00 };
++
++volatile uint32_t a1260_en0_ready = 0;
++volatile uint32_t a1260_en0_tx_pkts = 0;
++volatile uint32_t a1260_en0_tx_drops = 0;
++volatile uint32_t a1260_en0_rx_pkts = 0;
++volatile uint32_t a1260_en0_rx_drops = 0;
++
++static const uint8_t a1260_en0_bcast[ETHER_ADDR_LEN] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++
++static errno_t
++a1260_en0_output(ifnet_t ifp, mbuf_t m)
++{
++    size_t total = mbuf_pkthdr_len(m);
++    if (total == 0 || total > A1260_EN0_MAX_FRAME || !a1260_en0_tx_ring || !a1260_en0_lock) {
++        ++a1260_en0_tx_drops;
++        mbuf_freem(m);
++        return (0);
++    }
++
++    lck_mtx_lock(a1260_en0_lock);
++    uint32_t next = (a1260_en0_tx_head + 1U) & (A1260_EN0_TX_SLOTS - 1U);
++    if (next == a1260_en0_tx_tail) {
++        lck_mtx_unlock(a1260_en0_lock);
++        ++a1260_en0_tx_drops;
++        ifnet_stat_increment_out(ifp, 0, 0, 1);
++        mbuf_freem(m);
++        return (0);
++    }
++    struct a1260_en0_tx_slot *slot = &a1260_en0_tx_ring[a1260_en0_tx_head];
++    slot->len = (uint16_t)total;
++    mbuf_copydata(m, 0, total, slot->data);
++    a1260_en0_tx_head = next;
++    ++a1260_en0_tx_pkts;
++    thread_wakeup((event_t)&a1260_en0_tx_head);
++    lck_mtx_unlock(a1260_en0_lock);
++
++    ifnet_stat_increment_out(ifp, 1, (u_int32_t)total, 0);
++    mbuf_freem(m);
++    return (0);
++}
++
++static errno_t
++a1260_en0_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
++{
++    switch (cmd) {
++    case SIOCSIFADDR:
++        ifnet_set_flags(ifp, IFF_UP, IFF_UP);
++        return (0);
++    case SIOCSIFFLAGS:
++        return (0);
++    case SIOCSIFMTU: {
++        struct ifreq *ifr = (struct ifreq *)data;
++        if (!ifr || ifr->ifr_mtu < 68 || ifr->ifr_mtu > ETHERMTU)
++            return (EINVAL);
++        ifnet_set_mtu(ifp, ifr->ifr_mtu);
++        return (0);
++    }
++    case SIOCGIFDEVMTU: {
++        struct ifreq *ifr = (struct ifreq *)data;
++        if (!ifr) return (EINVAL);
++        ifr->ifr_devmtu.ifdm_current = ifnet_mtu(ifp);
++        ifr->ifr_devmtu.ifdm_max = ETHERMTU;
++        ifr->ifr_devmtu.ifdm_min = 68;
++        return (0);
++    }
++    case SIOCGIFMEDIA: {
++        struct ifmediareq *ifmr = (struct ifmediareq *)data;
++        if (!ifmr) return (EINVAL);
++        ifmr->ifm_current = IFM_ETHER | IFM_100_TX | IFM_FDX;
++        ifmr->ifm_active  = IFM_ETHER | IFM_100_TX | IFM_FDX;
++        ifmr->ifm_mask    = 0;
++        ifmr->ifm_status  = IFM_AVALID | (a1260_en0_link_up ? IFM_ACTIVE : 0);
++        ifmr->ifm_count   = 0;
++        return (0);
++    }
++    case SIOCADDMULTI:
++    case SIOCDELMULTI:
++        return (0);
++    default:
++        return (EOPNOTSUPP);
++    }
++}
++
++static void
++a1260_en0_detached(ifnet_t ifp)
++{
++    (void)ifp;
++}
++
++int
++a1260_en0_set_mac(const uint8_t mac[6])
++{
++    if (!a1260_en0_ifp || !mac)
++        return (-1);
++    bcopy(mac, a1260_en0_mac, ETHER_ADDR_LEN);
++    return (ifnet_set_lladdr(a1260_en0_ifp, a1260_en0_mac, ETHER_ADDR_LEN));
++}
++
++int
++a1260_en0_set_link(int up)
++{
++    if (!a1260_en0_ifp)
++        return (-1);
++    a1260_en0_link_up = up ? 1U : 0U;
++    if (up) {
++        ifnet_set_flags(a1260_en0_ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
++        ifnet_set_baudrate(a1260_en0_ifp, 72200000ULL);
++    } else {
++        ifnet_set_flags(a1260_en0_ifp, 0, IFF_RUNNING);
++    }
++    struct kern_event_msg ev;
++    bzero(&ev, sizeof(ev));
++    ev.total_size   = KEV_MSG_HEADER_SIZE;
++    ev.vendor_code  = KEV_VENDOR_APPLE;
++    ev.kev_class    = KEV_NETWORK_CLASS;
++    ev.kev_subclass = KEV_DL_SUBCLASS;
++    ev.event_code   = up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF;
++    ifnet_event(a1260_en0_ifp, &ev);
++    return (0);
++}
++
++int
++a1260_en0_rx_frame(const uint8_t *buf, uint32_t len)
++{
++    if (!a1260_en0_ifp || !buf || len < ETHER_HDR_LEN || len > A1260_EN0_MAX_FRAME) {
++        ++a1260_en0_rx_drops;
++        return (-1);
++    }
++    mbuf_t m = NULL;
++    unsigned int maxchunks = 1;
++    if (mbuf_allocpacket(MBUF_WAITOK, len, &maxchunks, &m) != 0 || !m) {
++        ++a1260_en0_rx_drops;
++        return (-1);
++    }
++    if (mbuf_copyback(m, 0, len, buf, MBUF_WAITOK) != 0 || mbuf_next(m) != NULL) {
++        mbuf_freem(m);
++        ++a1260_en0_rx_drops;
++        return (-1);
++    }
++    void *mdata = mbuf_data(m);
++    mbuf_pkthdr_setheader(m, mdata);
++    mbuf_pkthdr_setlen(m, len - ETHER_HDR_LEN);
++    mbuf_setdata(m, (char *)mdata + ETHER_HDR_LEN, len - ETHER_HDR_LEN);
++    mbuf_pkthdr_setrcvif(m, a1260_en0_ifp);
++
++    errno_t err = ifnet_input(a1260_en0_ifp, m, NULL);
++    if (err != 0) {
++        ++a1260_en0_rx_drops;
++        return ((int)err);
++    }
++    ++a1260_en0_rx_pkts;
++    ifnet_stat_increment_in(a1260_en0_ifp, 1, len, 0);
++    return (0);
++}
++
++int
++a1260_en0_tx_dequeue(uint8_t *outBuf, uint32_t maxLen, uint32_t timeoutMs, uint32_t *outLen)
++{
++    if (outLen) *outLen = 0;
++    if (!a1260_en0_tx_ring || !a1260_en0_lock || !outBuf || maxLen == 0)
++        return (-1);
++
++    lck_mtx_lock(a1260_en0_lock);
++    if (a1260_en0_tx_head == a1260_en0_tx_tail && timeoutMs > 0) {
++        if (timeoutMs > 5000U) timeoutMs = 5000U;
++        assert_wait_timeout((event_t)&a1260_en0_tx_head, THREAD_ABORTSAFE,
++                            timeoutMs, 1000 * NSEC_PER_USEC);
++        if (a1260_en0_tx_head != a1260_en0_tx_tail) {
++            clear_wait(current_thread(), THREAD_AWAKENED);
++        } else {
++            lck_mtx_unlock(a1260_en0_lock);
++            thread_block(THREAD_CONTINUE_NULL);
++            lck_mtx_lock(a1260_en0_lock);
++        }
++    }
++    if (a1260_en0_tx_head == a1260_en0_tx_tail) {
++        lck_mtx_unlock(a1260_en0_lock);
++        return (0); /* timeout / empty */
++    }
++    struct a1260_en0_tx_slot *slot = &a1260_en0_tx_ring[a1260_en0_tx_tail];
++    uint32_t n = slot->len;
++    if (n > maxLen) n = maxLen;
++    bcopy(slot->data, outBuf, n);
++    a1260_en0_tx_tail = (a1260_en0_tx_tail + 1U) & (A1260_EN0_TX_SLOTS - 1U);
++    lck_mtx_unlock(a1260_en0_lock);
++    if (outLen) *outLen = n;
++    return (1);
++}
++
++void
++a1260_en0_get_mac(uint8_t out[6])
++{
++    if (out) bcopy(a1260_en0_mac, out, ETHER_ADDR_LEN);
++}
++
++void
++a1260_en0_init(void)
++{
++    if (!PE_mt6580_selected() || a1260_en0_ifp)
++        return;
++
++    a1260_en0_lck_grp = lck_grp_alloc_init("a1260_en0", LCK_GRP_ATTR_NULL);
++    a1260_en0_lock = lck_mtx_alloc_init(a1260_en0_lck_grp, LCK_ATTR_NULL);
++    a1260_en0_tx_ring = (struct a1260_en0_tx_slot *)_MALLOC(
++        sizeof(struct a1260_en0_tx_slot) * A1260_EN0_TX_SLOTS, M_DEVBUF, M_WAITOK | M_ZERO);
++    if (!a1260_en0_lock || !a1260_en0_tx_ring) {
++        printf("A1260 en0: alloc failed\n");
++        return;
++    }
++
++    struct ifnet_init_params params;
++    bzero(&params, sizeof(params));
++    params.uniqueid       = "a1260en0";
++    params.uniqueid_len   = 8;
++    params.name           = "en";
++    params.unit           = 0;
++    params.family         = APPLE_IF_FAM_ETHERNET;
++    params.type           = IFT_ETHER;
++    params.output         = a1260_en0_output;
++    params.demux          = ether_demux;
++    params.add_proto      = ether_add_proto;
++    params.del_proto      = ether_del_proto;
++    params.check_multi    = ether_check_multi;
++    params.framer         = ether_frameout;
++    params.ioctl          = a1260_en0_ioctl;
++    params.detach         = a1260_en0_detached;
++    params.broadcast_addr = a1260_en0_bcast;
++    params.broadcast_len  = ETHER_ADDR_LEN;
++
++    errno_t err = ifnet_allocate(&params, &a1260_en0_ifp);
++    if (err != 0 || !a1260_en0_ifp) {
++        printf("A1260 en0: ifnet_allocate failed (%d)\n", err);
++        return;
++    }
++
++    ifnet_set_mtu(a1260_en0_ifp, ETHERMTU);
++    ifnet_set_addrlen(a1260_en0_ifp, ETHER_ADDR_LEN);
++    ifnet_set_hdrlen(a1260_en0_ifp, ETHER_HDR_LEN);
++    ifnet_set_baudrate(a1260_en0_ifp, 72200000ULL);
++    ifnet_set_flags(a1260_en0_ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff);
++
++    struct sockaddr_dl lladdr;
++    bzero(&lladdr, sizeof(lladdr));
++    lladdr.sdl_len    = sizeof(lladdr);
++    lladdr.sdl_family = AF_LINK;
++    lladdr.sdl_type   = IFT_ETHER;
++    lladdr.sdl_alen   = ETHER_ADDR_LEN;
++    bcopy(a1260_en0_mac, LLADDR(&lladdr), ETHER_ADDR_LEN);
++
++    err = ifnet_attach(a1260_en0_ifp, &lladdr);
++    if (err != 0) {
++        printf("A1260 en0: ifnet_attach failed (%d)\n", err);
++        ifnet_release(a1260_en0_ifp);
++        a1260_en0_ifp = NULL;
++        return;
++    }
++
++    a1260_en0_ready = 1U;
++    printf("A1260 en0: native BSD Ethernet attached (mac=%02x:%02x:%02x:%02x:%02x:%02x)\n",
++           a1260_en0_mac[0], a1260_en0_mac[1], a1260_en0_mac[2],
++           a1260_en0_mac[3], a1260_en0_mac[4], a1260_en0_mac[5]);
++}
 diff --git a/xnu/bsd/sys/spawn_internal.h b/xnu/bsd/sys/spawn_internal.h
 index fe58338..d24fdf7 100644
 --- a/xnu/bsd/sys/spawn_internal.h
@@ -2025,10 +2376,10 @@ diff --git a/xnu/config/newvers.pl b/xnu/config/newvers.pl
 old mode 100644
 new mode 100755
 diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp
-index 0c14785..49a24c9 100644
+index 0c14785..3c58b6d 100644
 --- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp
 +++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp
-@@ -32,8 +32,10 @@ extern void ios7leo_register_hid_touch(IOService *platform);
+@@ -32,8 +32,11 @@ extern void ios7leo_register_hid_touch(IOService *platform);
  extern "C" void ios7leo_prepare_log_reader(void);
  #endif
  #if BOARD_CONFIG_ARMPBA8
@@ -2036,10 +2387,11 @@ index 0c14785..49a24c9 100644
  extern void ios7lab_register_display(IOService *platform);
  extern void ios7lab_register_hid_touch(IOService *platform);
 +extern void mt6580_register_mali_gpu(IOService *platform);
++extern "C" void mt6580_register_wifi(IOService *platform);
  extern void ios7lab_register_sd(IOService *platform);
  #endif
  
-@@ -79,9 +81,15 @@ bool AppleARMPE::start(IOService * provider)
+@@ -79,9 +82,16 @@ bool AppleARMPE::start(IOService * provider)
          populate_model_name("Power Macintosh");
  
  #if BOARD_CONFIG_ARMPBA8
@@ -2050,6 +2402,7 @@ index 0c14785..49a24c9 100644
 +        ios7lab_register_display(this);
 +        ios7lab_register_hid_touch(this);
 +        mt6580_register_mali_gpu(this);
++        mt6580_register_wifi(this);
 +    } else {
 +        ios7lab_register_display(this);
 +        ios7lab_register_hid_touch(this);
@@ -2058,7 +2411,7 @@ index 0c14785..49a24c9 100644
  #endif
  #if defined(BOARD_CONFIG_QSD8250_LEO)
      ios7leo_register_display(this);
-@@ -110,6 +118,19 @@ IOService *AppleARMPE::probe(IOService * provider, SInt32 * score)
+@@ -110,6 +120,19 @@ IOService *AppleARMPE::probe(IOService * provider, SInt32 * score)
  
  bool AppleARMPE::getMachineName(char *name, int maxLength)
  {
@@ -2078,7 +2431,7 @@ index 0c14785..49a24c9 100644
      OSData *        prop;
      bool        ok = false;
  
-@@ -124,3 +145,20 @@ bool AppleARMPE::getMachineName(char *name, int maxLength)
+@@ -124,3 +147,20 @@ bool AppleARMPE::getMachineName(char *name, int maxLength)
      
      return(true);
  }
@@ -8184,6 +8537,1077 @@ index 0000000..3fd7fe9
 +    gpu->release();
 +}
 +#endif
+diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580WiFi.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580WiFi.cpp
+new file mode 100644
+index 0000000..e7d0a99
+--- /dev/null
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580WiFi.cpp
+@@ -0,0 +1,1065 @@
++#if BOARD_CONFIG_ARMPBA8
++/*
++ * MT6580 CONNSYS + Integrated AHB Wi-Fi Hardware Bridge for A1260 iOS 6.1.3.
++ *
++ * Register map, power-on sequence, MT6350 VCN18/VCN28/VCN33 rails, TOPRGU
++ * MCU reset (bit 12), EMI MPU region5 (0xa2d) & region6 (0xa28), and BTIF
++ * PIO transport verified verbatim against Linux kernel7:
++ *   - drivers/misc/mediatek/mt6580-connectivity/platform.c
++ *   - drivers/misc/mediatek/mt6580-connectivity/btif.c
++ *   - drivers/pmdomain/mediatek/mtk-scpsys.c (MT6580_POWER_DOMAIN_CONN)
++ *   - drivers/regulator/mt6350-regulator.c (VCN18/VCN28/VCN33)
++ *   - Documentation/arm/mediatek/mt6580-wifi.rst
++ */
++
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSString.h>
++
++extern "C" {
++#include <pexpert/pexpert.h>
++#include <mach/mach_time.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <kern/clock.h>
++extern boolean_t PE_mt6580_selected(void);
++extern void a1260_mt6580_btif_irq_set(uintptr_t btif_kva, int enable);
++extern void a1260_mt6580_bgf_irq_set(int enable);
++extern void a1260_mt6580_wlan_irq_set(int enable);
++extern volatile uint32_t a1260_btif_irq_enabled, a1260_btif_irq_cnt, a1260_btif_rx_overruns;
++extern volatile uint8_t  a1260_btif_rx_buf[4096];
++extern volatile uint32_t a1260_btif_rx_head, a1260_btif_rx_tail;
++extern volatile uint32_t a1260_bgf_irq_enabled, a1260_bgf_irq_cnt;
++extern volatile uint32_t a1260_wlan_irq_enabled, a1260_wlan_irq_armed, a1260_wlan_irq_cnt;
++
++extern volatile uint32_t a1260_en0_ready, a1260_en0_tx_pkts, a1260_en0_tx_drops;
++extern volatile uint32_t a1260_en0_rx_pkts, a1260_en0_rx_drops;
++extern int a1260_en0_set_mac(const uint8_t mac[6]);
++extern int a1260_en0_set_link(int up);
++extern int a1260_en0_rx_frame(const uint8_t *buf, uint32_t len);
++extern int a1260_en0_tx_dequeue(uint8_t *outBuf, uint32_t maxLen, uint32_t timeoutMs, uint32_t *outLen);
++extern void a1260_en0_get_mac(uint8_t out[6]);
++
++void a1260_mt6580_wifi_cmd(const char *arg, void (*emit)(const char *s));
++}
++
++/* MT6580 physical addresses */
++#define MT6580_TOPCKGEN_PA      0x10000000U
++#define MT6580_INFRACFG_PA      0x10001000U
++#define MT6580_GPIO_PA          0x10005000U
++#define MT6580_SCPSYS_PA        0x10006000U
++#define MT6580_TOPRGU_PA        0x10007000U
++#define MT6580_PWRAP_PA         0x1000f000U
++#define MT6580_EMIMPU_PA        0x10205000U
++#define MT6580_BTIF_PA          0x1100e000U
++#define MT6580_CONNSYS_MCU_PA   0x18070000U
++#define MT6580_WLAN_HIF_PA      0x180f0000U
++
++/* Reserved 2 MiB-aligned contiguous EMI memory outside XNU 464 MiB (0xa0000000..0xbd000000) */
++#define MT6580_CONN_EMI_PA      0x9e000000U
++#define MT6580_CONN_EMI_R6_PA   0x9e080000U /* 512 KiB shared AP+CONN window (region6) */
++#define MT6580_CONN_EMI_R6_SZ   0x00080000U
++
++/* EMI MPU registers */
++#define EMI_REGION5             0x188U
++#define EMI_REGION6             0x190U
++#define EMI_PERMISSIONS45       0x1b0U
++#define EMI_PERMISSIONS67       0x1b8U
++#define EMI_VIOLATION           0x1f0U
++#define EMI_VIOLATION_ADDRESS   0x1f8U
++#define EMI_WIFI_PERMISSION     0x0a2dU /* CONN-only region5 (Wi-Fi FW) */
++#define EMI_CONN_PERMISSION     0x0a28U /* AP+CONN region6 (WMT/debug) */
++
++/* SCPSYS / INFRACFG / TOPRGU */
++#define SPM_POWERON_CONFIG_SET  0x0000U
++#define SPM_CONN_PWR_CON        0x0280U
++#define SPM_PWR_STATUS          0x060cU
++#define SPM_PWR_STATUS_2ND      0x0610U
++#define PWR_RST_B_BIT           (1U << 0)
++#define PWR_ISO_BIT             (1U << 1)
++#define PWR_ON_BIT              (1U << 2)
++#define PWR_ON_2ND_BIT          (1U << 3)
++#define PWR_CLK_DIS_BIT         (1U << 4)
++#define PWR_STATUS_CONN         (1U << 1)
++#define CONN_SRAM_PDN_BIT       (1U << 8)
++#define INFRA_TOPAXI_PROTECTEN  0x0220U
++#define INFRA_TOPAXI_PROTECTSTA 0x0228U
++#define CONN_BUS_PROT_MASK      0x0310U
++#define WDT_SWSYSRST            0x0018U
++#define WDT_SWSYS_RST_KEY       0x88000000U
++#define TOPRGU_CONNSYS_MCU_RST  (1U << 12)
++
++/* MT6350 PMIC registers */
++#define MT6350_CID              0x0100U
++#define MT6350_VCN33_BT         0x0416U /* BIT(7)=EN, BIT(5)=HW, [3:2]=VOSEL */
++#define MT6350_VCN33_WIFI       0x0418U /* BIT(12)=EN, BIT(14)=HW */
++#define MT6350_VCN28_VSEL       0x041aU
++#define MT6350_VCN28_EN         0x041cU /* BIT(12)=EN, BIT(14)=HW */
++#define MT6350_VCN18_CTRL       0x0510U /* BIT(1)=HW */
++#define MT6350_VCN18_EN         0x0512U /* BIT(14)=EN */
++
++/* BTIF registers */
++#define BTIF_DATA               0x00U
++#define BTIF_IER                0x04U
++#define BTIF_IIR_FCR            0x08U
++#define BTIF_LCR                0x0cU
++#define BTIF_LSR                0x14U
++#define BTIF_SLEEP              0x48U
++#define BTIF_DMA_EN             0x4cU
++#define BTIF_TRIGGER            0x60U
++#define BTIF_WAKE               0x64U
++#define BTIF_HANDSHAKE          0x6cU
++
++/* UserClient selectors */
++enum {
++    WIFI_SEL_GET_INFO       = 0,
++    WIFI_SEL_CONNSYS_PWR    = 1,
++    WIFI_SEL_PALDO_CTRL     = 2,
++    WIFI_SEL_SET_VCN33      = 3,
++    WIFI_SEL_BTIF_OP        = 4,
++    WIFI_SEL_WLAN_REG       = 5,
++    WIFI_SEL_WAIT_IRQ       = 6,
++    WIFI_SEL_EN0_CTRL       = 7,
++    WIFI_SEL_EN0_RX         = 8,
++    WIFI_SEL_EN0_TX_DEQUEUE = 9,
++};
++
++/* PALDO types */
++enum {
++    PALDO_VCN18     = 0,
++    PALDO_VCN28     = 1,
++    PALDO_VCN33_WIFI= 2,
++    PALDO_VCN33_BT  = 3,
++    PALDO_PMIC_CID  = 4,
++};
++
++/* BTIF ops */
++enum {
++    BTIF_OP_OPEN    = 0,
++    BTIF_OP_CLOSE   = 1,
++    BTIF_OP_TX      = 2,
++    BTIF_OP_RX      = 3,
++    BTIF_OP_WAKE    = 4,
++    BTIF_OP_SLEEP   = 5,
++    BTIF_OP_FLUSH   = 6,
++};
++
++/* WLAN AHB HIF register ops */
++enum {
++    WLAN_OP_READ32      = 0,
++    WLAN_OP_WRITE32     = 1,
++    WLAN_OP_BURST_READ  = 2,
++    WLAN_OP_BURST_WRITE = 3,
++    WLAN_OP_IRQ_ENABLE  = 4,
++    WLAN_OP_IRQ_DISABLE = 5,
++    WLAN_OP_MCU_READ32  = 6,
++    WLAN_OP_MCU_WRITE32 = 7,
++};
++
++static inline void wifi_udelay(unsigned us)
++{
++    uint64_t t0 = mach_absolute_time();
++    uint64_t dt = (uint64_t)us * 1000ULL;
++    while ((mach_absolute_time() - t0) < dt)
++        __asm__ volatile("" ::: "memory");
++}
++
++static bool wifi_pwrap_wait(volatile uint32_t *pw, uint32_t targetFsm, uint32_t *rdataOut)
++{
++    for (unsigned i = 0; i < 4000; ++i) {
++        uint32_t rdata = pw[0xa0 / 4];
++        uint32_t fsm = (rdata >> 16) & 7U;
++        if (fsm == targetFsm) {
++            if (rdataOut) *rdataOut = rdata;
++            return true;
++        }
++        if (targetFsm == 0U && fsm == 6U) {
++            pw[0xa4 / 4] = 1U;
++            __sync_synchronize();
++        }
++        wifi_udelay(5);
++    }
++    return false;
++}
++
++static bool wifi_pwrap_read(volatile uint32_t *pw, uint16_t reg, uint16_t *out)
++{
++    uint32_t rdata = 0;
++    if (!wifi_pwrap_wait(pw, 0U, 0)) return false;
++    pw[0x9c / 4] = (((uint32_t)reg >> 1) << 16);
++    __sync_synchronize();
++    if (!wifi_pwrap_wait(pw, 6U, &rdata)) return false;
++    pw[0xa4 / 4] = 1U;
++    __sync_synchronize();
++    if (out) *out = (uint16_t)(rdata & 0xffffU);
++    return true;
++}
++
++static bool wifi_pwrap_write(volatile uint32_t *pw, uint16_t reg, uint16_t val)
++{
++    if (!wifi_pwrap_wait(pw, 0U, 0)) return false;
++    pw[0x9c / 4] = (1U << 31) | (((uint32_t)reg >> 1) << 16) | (uint32_t)val;
++    __sync_synchronize();
++    return wifi_pwrap_wait(pw, 0U, 0);
++}
++
++static bool wifi_pwrap_update(volatile uint32_t *pw, uint16_t reg, uint16_t mask, uint16_t val)
++{
++    uint16_t cur = 0;
++    if (!wifi_pwrap_read(pw, reg, &cur)) return false;
++    uint16_t nxt = (uint16_t)((cur & ~mask) | (val & mask));
++    return wifi_pwrap_write(pw, reg, nxt);
++}
++
++class MT6580WiFiBridge : public IOService {
++    OSDeclareDefaultStructors(MT6580WiFiBridge)
++
++    IOLock *lock;
++    IOMemoryDescriptor *topDesc, *infraDesc, *gpioDesc, *scpDesc, *rguDesc;
++    IOMemoryDescriptor *pwDesc, *mpuDesc, *btifDesc, *mcuDesc, *wlanDesc, *emiR6Desc;
++    IOMemoryMap *topMap, *infraMap, *gpioMap, *scpMap, *rguMap;
++    IOMemoryMap *pwMap, *mpuMap, *btifMap, *mcuMap, *wlanMap;
++    volatile uint32_t *topRegs, *infraRegs, *gpioRegs, *scpRegs, *rguRegs;
++    volatile uint32_t *pwRegs, *mpuRegs, *btifRegs, *mcuRegs, *wlanRegs;
++
++    bool hwMapped;
++    bool consysOn;
++    bool btifOpen;
++    bool v18On, v28On, v33WifiOn, v33BtOn;
++    uint32_t chipId;
++    uint32_t vcn33Level;
++    uint32_t mpuR5, mpuP45, mpuR6, mpuP67, mpuViol, mpuViolAddr;
++    uint32_t lastErr;
++
++    void mcuReset(bool assertRst);
++    bool configureEmiMpu(void);
++    bool setVcn18(bool on);
++    bool setVcn28(bool on);
++    bool setVcn33Wifi(bool on);
++    bool setVcn33Bt(bool on);
++    bool scpsysConnOn(void);
++    bool scpsysConnOff(void);
++
++public:
++    virtual bool init(OSDictionary *dict = 0);
++    virtual bool start(IOService *provider);
++    virtual void free(void);
++    virtual IOReturn newUserClient(task_t task, void *security, UInt32 type,
++                                   OSDictionary *properties, IOUserClient **handler);
++
++    IOReturn opGetInfo(uint64_t *out, uint32_t *outCount);
++    IOReturn opConsysPower(bool on, uint64_t *out, uint32_t *outCount);
++    IOReturn opPaldoCtrl(uint32_t type, bool on, uint64_t *out, uint32_t *outCount);
++    IOReturn opSetVcn33(uint32_t level);
++    IOReturn opBtif(uint32_t op, uint32_t arg, const uint8_t *inBuf, uint32_t inLen,
++                    uint8_t *outBuf, uint32_t *outLen, uint64_t *sOut, uint32_t *sOutCnt);
++    IOReturn opWlanReg(uint32_t op, uint32_t offset, uint32_t val,
++                       const uint8_t *inBuf, uint32_t inLen,
++                       uint8_t *outBuf, uint32_t *outLen, uint64_t *sOut, uint32_t *sOutCnt);
++    IOReturn opWaitIrq(uint32_t which, uint32_t lastSeq, uint32_t timeoutMs,
++                       uint64_t *out, uint32_t *outCount);
++    IOReturn opEn0Ctrl(uint32_t op, const uint8_t *inBuf, uint32_t inLen);
++    IOReturn opEn0Rx(const uint8_t *inBuf, uint32_t inLen);
++    IOReturn opEn0TxDequeue(uint32_t timeoutMs, uint8_t *outBuf, uint32_t *outLen);
++    IOMemoryDescriptor *getEmiR6Descriptor(void) { return emiR6Desc; }
++
++    void dumpStatus(void (*emit)(const char *s));
++};
++
++class MT6580WiFiUserClient : public IOUserClient {
++    OSDeclareDefaultStructors(MT6580WiFiUserClient)
++    MT6580WiFiBridge *owner;
++public:
++    virtual bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties);
++    virtual bool start(IOService *provider);
++    virtual IOReturn clientClose(void);
++    virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory);
++    virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++                                    IOExternalMethodDispatch *, OSObject *, void *);
++};
++
++OSDefineMetaClassAndStructors(MT6580WiFiBridge, IOService)
++OSDefineMetaClassAndStructors(MT6580WiFiUserClient, IOUserClient)
++
++static MT6580WiFiBridge *g_mt6580_wifi = 0;
++
++static volatile uint32_t *mapPhys(uint32_t pa, uint32_t sz, IOMemoryDescriptor **dOut, IOMemoryMap **mOut)
++{
++    IOMemoryDescriptor *d = IOMemoryDescriptor::withPhysicalAddress(pa, sz, kIODirectionInOut);
++    IOMemoryMap *m = d ? d->map(kIOMapInhibitCache) : 0;
++    if (!m || !m->getAddress()) {
++        if (m) m->release();
++        if (d) d->release();
++        return 0;
++    }
++    *dOut = d;
++    *mOut = m;
++    return (volatile uint32_t *)m->getAddress();
++}
++
++bool MT6580WiFiBridge::init(OSDictionary *dict)
++{
++    if (!IOService::init(dict)) return false;
++    lock = 0;
++    topDesc = infraDesc = gpioDesc = scpDesc = rguDesc = 0;
++    pwDesc = mpuDesc = btifDesc = mcuDesc = wlanDesc = emiR6Desc = 0;
++    topMap = infraMap = gpioMap = scpMap = rguMap = 0;
++    pwMap = mpuMap = btifMap = mcuMap = wlanMap = 0;
++    topRegs = infraRegs = gpioRegs = scpRegs = rguRegs = 0;
++    pwRegs = mpuRegs = btifRegs = mcuRegs = wlanRegs = 0;
++    hwMapped = consysOn = btifOpen = false;
++    v18On = v28On = v33WifiOn = v33BtOn = false;
++    chipId = vcn33Level = 0;
++    mpuR5 = mpuP45 = mpuR6 = mpuP67 = mpuViol = mpuViolAddr = 0;
++    lastErr = 0;
++    return true;
++}
++
++bool MT6580WiFiBridge::start(IOService *provider)
++{
++    if (!IOService::start(provider) || !PE_mt6580_selected())
++        return false;
++
++    lock = IOLockAlloc();
++    if (!lock) return false;
++
++    topRegs   = mapPhys(MT6580_TOPCKGEN_PA,    0x2000U, &topDesc,   &topMap);
++    infraRegs = mapPhys(MT6580_INFRACFG_PA,    0x1000U, &infraDesc, &infraMap);
++    gpioRegs  = mapPhys(MT6580_GPIO_PA,        0x1000U, &gpioDesc,  &gpioMap);
++    scpRegs   = mapPhys(MT6580_SCPSYS_PA,      0x1000U, &scpDesc,   &scpMap);
++    rguRegs   = mapPhys(MT6580_TOPRGU_PA,      0x1000U, &rguDesc,   &rguMap);
++    pwRegs    = mapPhys(MT6580_PWRAP_PA,       0x1000U, &pwDesc,    &pwMap);
++    mpuRegs   = mapPhys(MT6580_EMIMPU_PA,      0x1000U, &mpuDesc,   &mpuMap);
++    btifRegs  = mapPhys(MT6580_BTIF_PA,        0x1000U, &btifDesc,  &btifMap);
++    mcuRegs   = mapPhys(MT6580_CONNSYS_MCU_PA, 0x1000U, &mcuDesc,   &mcuMap);
++    wlanRegs  = mapPhys(MT6580_WLAN_HIF_PA,    0x1000U, &wlanDesc,  &wlanMap);
++    emiR6Desc = IOMemoryDescriptor::withPhysicalAddress(
++        MT6580_CONN_EMI_R6_PA, MT6580_CONN_EMI_R6_SZ, kIODirectionInOut);
++
++    if (!topRegs || !infraRegs || !gpioRegs || !scpRegs || !rguRegs ||
++        !pwRegs || !mpuRegs || !btifRegs || !mcuRegs || !wlanRegs || !emiR6Desc) {
++        kprintf("A1260 WIFI: MMIO map failed\n");
++        return false;
++    }
++
++    hwMapped = true;
++    g_mt6580_wifi = this;
++    setName("MT6580WiFiBridge");
++    setProperty("CONNSYSEmiBase", (unsigned long long)MT6580_CONN_EMI_PA, 32);
++    kprintf("A1260 WIFI: MT6580WiFiBridge ready (emi=0x%08x en0=%u)\n",
++            MT6580_CONN_EMI_PA, (unsigned)a1260_en0_ready);
++    return true;
++}
++
++void MT6580WiFiBridge::free(void)
++{
++    if (g_mt6580_wifi == this) g_mt6580_wifi = 0;
++    if (emiR6Desc) emiR6Desc->release();
++    if (wlanMap) wlanMap->release(); if (wlanDesc) wlanDesc->release();
++    if (mcuMap)  mcuMap->release();  if (mcuDesc)  mcuDesc->release();
++    if (btifMap) btifMap->release(); if (btifDesc) btifDesc->release();
++    if (mpuMap)  mpuMap->release();  if (mpuDesc)  mpuDesc->release();
++    if (pwMap)   pwMap->release();   if (pwDesc)   pwDesc->release();
++    if (rguMap)  rguMap->release();  if (rguDesc)  rguDesc->release();
++    if (scpMap)  scpMap->release();  if (scpDesc)  scpDesc->release();
++    if (gpioMap) gpioMap->release(); if (gpioDesc) gpioDesc->release();
++    if (infraMap) infraMap->release(); if (infraDesc) infraDesc->release();
++    if (topMap)  topMap->release();  if (topDesc)  topDesc->release();
++    if (lock) IOLockFree(lock);
++    IOService::free();
++}
++
++void MT6580WiFiBridge::mcuReset(bool assertRst)
++{
++    uint32_t v = rguRegs[WDT_SWSYSRST / 4] & ~0xff000000U;
++    if (assertRst) v |= TOPRGU_CONNSYS_MCU_RST;
++    else           v &= ~TOPRGU_CONNSYS_MCU_RST;
++    rguRegs[WDT_SWSYSRST / 4] = v | WDT_SWSYS_RST_KEY;
++    __sync_synchronize();
++    (void)rguRegs[WDT_SWSYSRST / 4];
++}
++
++bool MT6580WiFiBridge::configureEmiMpu(void)
++{
++    /* Exact MT6580 stock windows (platform.c:97-182):
++     *   region5: 0x9e000000..0x9e07ffff -> 0x0a2d (CONN only, Wi-Fi FW RAM)
++     *   region6: 0x9e080000..0x9e0fffff -> 0x0a28 (AP+CONN, WMT/debug) */
++    const uint32_t r5Bounds = (((MT6580_CONN_EMI_PA - 0x80000000U) >> 16) << 16) |
++                              (((MT6580_CONN_EMI_PA + 0x7ffffU - 0x80000000U) >> 16) & 0xffffU);
++    const uint32_t r6Bounds = (((MT6580_CONN_EMI_R6_PA - 0x80000000U) >> 16) << 16) |
++                              (((MT6580_CONN_EMI_R6_PA + 0x7ffffU - 0x80000000U) >> 16) & 0xffffU);
++
++    uint32_t oldP45 = mpuRegs[EMI_PERMISSIONS45 / 4];
++    uint32_t oldP67 = mpuRegs[EMI_PERMISSIONS67 / 4];
++
++    /* Program region5 preserving region4 (low 16 bits of P45) */
++    uint32_t pres45 = oldP45 & 0x0000ffffU;
++    uint32_t exp45  = pres45 | (EMI_WIFI_PERMISSION << 16);
++    mpuRegs[EMI_PERMISSIONS45 / 4] = pres45; (void)mpuRegs[EMI_PERMISSIONS45 / 4];
++    mpuRegs[EMI_REGION5 / 4]       = r5Bounds; (void)mpuRegs[EMI_REGION5 / 4];
++    mpuRegs[EMI_PERMISSIONS45 / 4] = exp45; (void)mpuRegs[EMI_PERMISSIONS45 / 4];
++
++    /* Program region6 preserving region7 (high 16 bits of P67) */
++    uint32_t pres67 = oldP67 & 0xffff0000U;
++    uint32_t exp67  = pres67 | EMI_CONN_PERMISSION;
++    mpuRegs[EMI_PERMISSIONS67 / 4] = pres67; (void)mpuRegs[EMI_PERMISSIONS67 / 4];
++    mpuRegs[EMI_REGION6 / 4]       = r6Bounds; (void)mpuRegs[EMI_REGION6 / 4];
++    mpuRegs[EMI_PERMISSIONS67 / 4] = exp67; (void)mpuRegs[EMI_PERMISSIONS67 / 4];
++    __sync_synchronize();
++
++    mpuR5       = mpuRegs[EMI_REGION5 / 4];
++    mpuP45      = mpuRegs[EMI_PERMISSIONS45 / 4];
++    mpuR6       = mpuRegs[EMI_REGION6 / 4];
++    mpuP67      = mpuRegs[EMI_PERMISSIONS67 / 4];
++    mpuViol     = mpuRegs[EMI_VIOLATION / 4];
++    mpuViolAddr = mpuRegs[EMI_VIOLATION_ADDRESS / 4];
++    return (mpuR5 == r5Bounds && mpuP45 == exp45 && mpuR6 == r6Bounds && mpuP67 == exp67);
++}
++
++bool MT6580WiFiBridge::setVcn18(bool on)
++{
++    if (v18On == on) return true;
++    if (on) {
++        if (!wifi_pwrap_update(pwRegs, MT6350_VCN18_CTRL, (1U << 1), 0)) return false;
++        if (!wifi_pwrap_update(pwRegs, MT6350_VCN18_EN, (1U << 14), (1U << 14))) return false;
++        wifi_udelay(300);
++    } else {
++        if (!wifi_pwrap_update(pwRegs, MT6350_VCN18_EN, (1U << 14), 0)) return false;
++    }
++    v18On = on;
++    return true;
++}
++
++bool MT6580WiFiBridge::setVcn28(bool on)
++{
++    if (v28On == on) return true;
++    uint16_t mask = (1U << 14) | (1U << 12);
++    if (!wifi_pwrap_update(pwRegs, MT6350_VCN28_EN, mask, on ? (1U << 12) : 0))
++        return false;
++    if (on) wifi_udelay(264);
++    v28On = on;
++    return true;
++}
++
++bool MT6580WiFiBridge::setVcn33Wifi(bool on)
++{
++    if (v33WifiOn == on) return true;
++    uint16_t mask = (1U << 14) | (1U << 12);
++    if (!wifi_pwrap_update(pwRegs, MT6350_VCN33_WIFI, mask, on ? (1U << 12) : 0))
++        return false;
++    if (on) wifi_udelay(264);
++    v33WifiOn = on;
++    return true;
++}
++
++bool MT6580WiFiBridge::setVcn33Bt(bool on)
++{
++    if (v33BtOn == on) return true;
++    uint16_t mask = (1U << 5) | (1U << 7);
++    if (!wifi_pwrap_update(pwRegs, MT6350_VCN33_BT, mask, on ? (1U << 7) : 0))
++        return false;
++    if (on) wifi_udelay(264);
++    v33BtOn = on;
++    return true;
++}
++
++bool MT6580WiFiBridge::scpsysConnOn(void)
++{
++    scpRegs[SPM_POWERON_CONFIG_SET / 4] = 0x0b160001U;
++    __sync_synchronize();
++
++    volatile uint32_t *ctl = &scpRegs[SPM_CONN_PWR_CON / 4];
++    uint32_t v = *ctl;
++    v |= PWR_ON_BIT;     *ctl = v; __sync_synchronize();
++    v |= PWR_ON_2ND_BIT; *ctl = v; __sync_synchronize();
++
++    bool pwrAck = false;
++    for (unsigned i = 0; i < 10000; ++i) {
++        if ((scpRegs[SPM_PWR_STATUS / 4] & PWR_STATUS_CONN) &&
++            (scpRegs[SPM_PWR_STATUS_2ND / 4] & PWR_STATUS_CONN)) {
++            pwrAck = true;
++            break;
++        }
++        wifi_udelay(10);
++    }
++    if (!pwrAck) return false;
++
++    v &= ~PWR_CLK_DIS_BIT; *ctl = v; __sync_synchronize();
++    v &= ~PWR_ISO_BIT;     *ctl = v; __sync_synchronize();
++    v |= PWR_RST_B_BIT;    *ctl = v; __sync_synchronize();
++    v &= ~CONN_SRAM_PDN_BIT; *ctl = v; __sync_synchronize();
++    wifi_udelay(50);
++
++    infraRegs[INFRA_TOPAXI_PROTECTEN / 4] &= ~CONN_BUS_PROT_MASK;
++    __sync_synchronize();
++    for (unsigned i = 0; i < 10000; ++i) {
++        if ((infraRegs[INFRA_TOPAXI_PROTECTSTA / 4] & CONN_BUS_PROT_MASK) == 0)
++            return true;
++        wifi_udelay(10);
++    }
++    return false;
++}
++
++bool MT6580WiFiBridge::scpsysConnOff(void)
++{
++    infraRegs[INFRA_TOPAXI_PROTECTEN / 4] |= CONN_BUS_PROT_MASK;
++    __sync_synchronize();
++    for (unsigned i = 0; i < 10000; ++i) {
++        if ((infraRegs[INFRA_TOPAXI_PROTECTSTA / 4] & CONN_BUS_PROT_MASK) == CONN_BUS_PROT_MASK)
++            break;
++        wifi_udelay(10);
++    }
++    mcuReset(true);
++
++    scpRegs[SPM_POWERON_CONFIG_SET / 4] = 0x0b160001U;
++    __sync_synchronize();
++    volatile uint32_t *ctl = &scpRegs[SPM_CONN_PWR_CON / 4];
++    uint32_t v = *ctl;
++    v |= CONN_SRAM_PDN_BIT; *ctl = v; __sync_synchronize();
++    v |= PWR_ISO_BIT;       *ctl = v; __sync_synchronize();
++    v &= ~PWR_RST_B_BIT;    *ctl = v; __sync_synchronize();
++    v |= PWR_CLK_DIS_BIT;   *ctl = v; __sync_synchronize();
++    v &= ~(PWR_ON_BIT | PWR_ON_2ND_BIT); *ctl = v; __sync_synchronize();
++    return true;
++}
++
++IOReturn MT6580WiFiBridge::opConsysPower(bool on, uint64_t *out, uint32_t *outCount)
++{
++    IOLockLock(lock);
++    if (!on) {
++        a1260_mt6580_bgf_irq_set(0);
++        a1260_mt6580_wlan_irq_set(0);
++        if (consysOn) {
++            scpsysConnOff();
++            setVcn33Wifi(false);
++            setVcn33Bt(false);
++            setVcn28(false);
++            setVcn18(false);
++            consysOn = false;
++        }
++        IOLockUnlock(lock);
++        if (out && outCount && *outCount >= 2) { out[0] = 0; out[1] = 0; *outCount = 2; }
++        return kIOReturnSuccess;
++    }
++
++    if (consysOn) {
++        uint32_t cid = chipId;
++        IOLockUnlock(lock);
++        if (out && outCount && *outCount >= 2) { out[0] = cid; out[1] = MT6580_CONN_EMI_PA; *outCount = 2; }
++        return kIOReturnSuccess;
++    }
++
++    /* Exact mt6580_consys_on() order from platform.c:225-260 */
++    mcuReset(true);
++    if (!configureEmiMpu()) {
++        lastErr = 1;
++        IOLockUnlock(lock);
++        return kIOReturnError;
++    }
++    if (!setVcn18(true)) {
++        lastErr = 2;
++        IOLockUnlock(lock);
++        return kIOReturnError;
++    }
++    /* Choose RF XO source in GPIO block (co_clock_flag=1); preserve CLKBUF2 HW ownership. */
++    uint32_t gv = gpioRegs[0x13c / 4];
++    gpioRegs[0x13c / 4] = (gv & ~(3U << 6)) | (1U << 7);
++    /* Map 0x9e000000 into CONNSYS EMI window (TOPCKGEN + 0x1320). */
++    uint32_t ev = topRegs[0x1320 / 4];
++    topRegs[0x1320 / 4] = (ev & ~0x1fffU) | (MT6580_CONN_EMI_PA >> 20) | (1U << 12);
++    __sync_synchronize();
++
++    if (!scpsysConnOn()) {
++        lastErr = 3;
++        setVcn18(false);
++        IOLockUnlock(lock);
++        return kIOReturnTimeout;
++    }
++
++    wifi_udelay(10);
++    uint32_t cid = 0;
++    for (unsigned i = 0; i < 10000; ++i) {
++        cid = mcuRegs[0x08 / 4];
++        if (cid == 0x6580U) break;
++        wifi_udelay(20);
++    }
++    if (cid != 0x6580U) {
++        lastErr = 4;
++        chipId = cid;
++        scpsysConnOff();
++        setVcn18(false);
++        IOLockUnlock(lock);
++        kprintf("A1260 WIFI: CONNSYS chipid mismatch 0x%x\n", (unsigned)cid);
++        return kIOReturnNotFound;
++    }
++    chipId = cid;
++    mcuRegs[0x110 / 4] |= (1U << 18);
++    __sync_synchronize();
++    mcuReset(false);
++    IOSleep(20); /* Boot ROM/oscillator settle */
++
++    consysOn = true;
++    lastErr = 0;
++    mpuViol = mpuRegs[EMI_VIOLATION / 4];
++    mpuViolAddr = mpuRegs[EMI_VIOLATION_ADDRESS / 4];
++    kprintf("A1260 WIFI: CONNSYS ON chip=0x%x emi=0x%08x map=0x%x mpu5=%08x/%08x mpu6=%08x/%08x viol=%x/%x\n",
++            (unsigned)chipId, MT6580_CONN_EMI_PA, (unsigned)topRegs[0x1320 / 4],
++            (unsigned)mpuR5, (unsigned)mpuP45, (unsigned)mpuR6, (unsigned)mpuP67,
++            (unsigned)mpuViol, (unsigned)mpuViolAddr);
++    IOLockUnlock(lock);
++
++    if (out && outCount && *outCount >= 2) {
++        out[0] = chipId;
++        out[1] = MT6580_CONN_EMI_PA;
++        *outCount = 2;
++    }
++    return kIOReturnSuccess;
++}
++
++IOReturn MT6580WiFiBridge::opPaldoCtrl(uint32_t type, bool on, uint64_t *out, uint32_t *outCount)
++{
++    IOLockLock(lock);
++    bool ok = false;
++    uint32_t val = 0;
++    switch (type) {
++    case PALDO_VCN18:      ok = setVcn18(on); break;
++    case PALDO_VCN28:      ok = setVcn28(on); break;
++    case PALDO_VCN33_WIFI: ok = setVcn33Wifi(on); break;
++    case PALDO_VCN33_BT:   ok = setVcn33Bt(on); break;
++    case PALDO_PMIC_CID: {
++        uint16_t cid = 0;
++        ok = wifi_pwrap_read(pwRegs, MT6350_CID, &cid);
++        val = cid;
++        break;
++    }
++    default: break;
++    }
++    IOLockUnlock(lock);
++    if (out && outCount && *outCount >= 1) { out[0] = val; *outCount = 1; }
++    return ok ? kIOReturnSuccess : kIOReturnError;
++}
++
++IOReturn MT6580WiFiBridge::opSetVcn33(uint32_t level)
++{
++    if (level > 3U) return kIOReturnBadArgument;
++    IOLockLock(lock);
++    bool ok = wifi_pwrap_update(pwRegs, MT6350_VCN33_BT, (3U << 2), (uint16_t)(level << 2));
++    if (ok) {
++        uint16_t rb = 0;
++        if (!wifi_pwrap_read(pwRegs, MT6350_VCN33_BT, &rb) || ((rb >> 2) & 3U) != level)
++            ok = false;
++        else
++            vcn33Level = level;
++    }
++    IOLockUnlock(lock);
++    return ok ? kIOReturnSuccess : kIOReturnError;
++}
++
++IOReturn MT6580WiFiBridge::opBtif(uint32_t op, uint32_t arg, const uint8_t *inBuf, uint32_t inLen,
++                                  uint8_t *outBuf, uint32_t *outLen, uint64_t *sOut, uint32_t *sOutCnt)
++{
++    if (op == BTIF_OP_OPEN) {
++        IOLockLock(lock);
++        /* Enable CLK_MT6580_TOP_BTIF: CG_CTRL1 (TOPCKGEN+0x24) bit 12 clear-to-enable */
++        topRegs[0x24 / 4] &= ~(1U << 12);
++        __sync_synchronize();
++        wifi_udelay(20);
++        /* Exact mtk_wcn_btif_open() register sequence from kernel7 btif.c:245-256 */
++        btifRegs[BTIF_IER / 4] = 0U;
++        btifRegs[BTIF_LCR / 4] = 0U;
++        btifRegs[BTIF_HANDSHAKE / 4] = 1U;
++        btifRegs[BTIF_SLEEP / 4] = 0U;
++        btifRegs[BTIF_IIR_FCR / 4] = (1U << 1); btifRegs[BTIF_IIR_FCR / 4] = 0U;
++        btifRegs[BTIF_IIR_FCR / 4] = (1U << 2); btifRegs[BTIF_IIR_FCR / 4] = 0U;
++        btifRegs[BTIF_TRIGGER / 4] = 8U | (1U << 4);
++        btifRegs[BTIF_DMA_EN / 4] = (1U << 2); /* PIO with RX timeout auto reset */
++        a1260_btif_rx_head = 0;
++        a1260_btif_rx_tail = 0;
++        __sync_synchronize();
++        btifRegs[BTIF_IER / 4] = 0x01U;     /* RX data available IRQ */
++        __sync_synchronize();
++        a1260_mt6580_btif_irq_set((uintptr_t)btifRegs, 1);
++        btifOpen = true;
++        IOLockUnlock(lock);
++        return kIOReturnSuccess;
++    }
++    if (op == BTIF_OP_CLOSE) {
++        IOLockLock(lock);
++        if (btifOpen) {
++            btifRegs[BTIF_IER / 4] = 0U;
++            a1260_mt6580_btif_irq_set(0, 0);
++            topRegs[0x24 / 4] |= (1U << 12);
++            __sync_synchronize();
++            btifOpen = false;
++        }
++        IOLockUnlock(lock);
++        return kIOReturnSuccess;
++    }
++    if (op == BTIF_OP_WAKE) {
++        IOLockLock(lock);
++        /* BSP exact WAKE pulse: low 80 us then rising edge (mt6580-wifi.rst:48) */
++        btifRegs[BTIF_WAKE / 4] = 0U;
++        __sync_synchronize();
++        wifi_udelay(80);
++        btifRegs[BTIF_WAKE / 4] = 1U;
++        __sync_synchronize();
++        IOLockUnlock(lock);
++        return kIOReturnSuccess;
++    }
++    if (op == BTIF_OP_FLUSH) {
++        IOLockLock(lock);
++        a1260_btif_rx_tail = a1260_btif_rx_head;
++        IOLockUnlock(lock);
++        return kIOReturnSuccess;
++    }
++    if (op == BTIF_OP_TX) {
++        if (!inBuf || inLen == 0) return kIOReturnBadArgument;
++        IOLockLock(lock);
++        if (!btifOpen) { IOLockUnlock(lock); return kIOReturnNotOpen; }
++        uint32_t sent = 0;
++        while (sent < inLen) {
++            bool rdy = false;
++            for (unsigned w = 0; w < 20000; ++w) {
++                if (btifRegs[BTIF_LSR / 4] & (1U << 5)) { rdy = true; break; }
++                wifi_udelay(5);
++            }
++            if (!rdy) break;
++            btifRegs[BTIF_DATA / 4] = inBuf[sent++];
++        }
++        __sync_synchronize();
++        IOLockUnlock(lock);
++        if (sOut && sOutCnt && *sOutCnt >= 1) { sOut[0] = sent; *sOutCnt = 1; }
++        return (sent == inLen) ? kIOReturnSuccess : kIOReturnTimeout;
++    }
++    if (op == BTIF_OP_RX) {
++        if (!outBuf || !outLen || *outLen == 0) return kIOReturnBadArgument;
++        uint32_t cap = *outLen;
++        uint32_t timeoutMs = arg;
++        if (timeoutMs > 5000U) timeoutMs = 5000U;
++        uint32_t seq = a1260_btif_irq_cnt;
++        if (a1260_btif_rx_head == a1260_btif_rx_tail && timeoutMs > 0) {
++            assert_wait_timeout((event_t)&a1260_btif_irq_cnt, THREAD_ABORTSAFE,
++                                timeoutMs, 1000 * NSEC_PER_USEC);
++            if (a1260_btif_rx_head != a1260_btif_rx_tail || a1260_btif_irq_cnt != seq)
++                clear_wait(current_thread(), THREAD_AWAKENED);
++            else
++                thread_block(THREAD_CONTINUE_NULL);
++        }
++        uint32_t got = 0;
++        while (got < cap && a1260_btif_rx_tail != a1260_btif_rx_head) {
++            outBuf[got++] = a1260_btif_rx_buf[a1260_btif_rx_tail];
++            a1260_btif_rx_tail = (a1260_btif_rx_tail + 1U) & 4095U;
++        }
++        *outLen = got;
++        if (sOut && sOutCnt && *sOutCnt >= 1) { sOut[0] = got; *sOutCnt = 1; }
++        return kIOReturnSuccess;
++    }
++    return kIOReturnBadArgument;
++}
++
++IOReturn MT6580WiFiBridge::opWlanReg(uint32_t op, uint32_t offset, uint32_t val,
++                                     const uint8_t *inBuf, uint32_t inLen,
++                                     uint8_t *outBuf, uint32_t *outLen,
++                                     uint64_t *sOut, uint32_t *sOutCnt)
++{
++    if (!consysOn) return kIOReturnNotReady;
++    if ((offset & 3U) != 0 || offset >= 0x1000U) return kIOReturnBadArgument;
++
++    switch (op) {
++    case WLAN_OP_READ32: {
++        uint32_t v = wlanRegs[offset / 4];
++        if (sOut && sOutCnt && *sOutCnt >= 1) { sOut[0] = v; *sOutCnt = 1; }
++        return kIOReturnSuccess;
++    }
++    case WLAN_OP_WRITE32:
++        wlanRegs[offset / 4] = val;
++        __sync_synchronize();
++        return kIOReturnSuccess;
++    case WLAN_OP_MCU_READ32: {
++        uint32_t v = mcuRegs[offset / 4];
++        if (sOut && sOutCnt && *sOutCnt >= 1) { sOut[0] = v; *sOutCnt = 1; }
++        return kIOReturnSuccess;
++    }
++    case WLAN_OP_MCU_WRITE32:
++        mcuRegs[offset / 4] = val;
++        __sync_synchronize();
++        return kIOReturnSuccess;
++    case WLAN_OP_BURST_READ: {
++        if (!outBuf || !outLen || *outLen == 0) return kIOReturnBadArgument;
++        uint32_t nBytes = *outLen;
++        uint32_t nWords = (nBytes + 3U) / 4U;
++        uint32_t *dst = (uint32_t *)(void *)outBuf;
++        for (uint32_t i = 0; i < nWords; ++i)
++            dst[i] = wlanRegs[offset / 4];
++        return kIOReturnSuccess;
++    }
++    case WLAN_OP_BURST_WRITE: {
++        if (!inBuf || inLen == 0) return kIOReturnBadArgument;
++        uint32_t nWords = (inLen + 3U) / 4U;
++        const uint32_t *src = (const uint32_t *)(const void *)inBuf;
++        for (uint32_t i = 0; i < nWords; ++i)
++            wlanRegs[offset / 4] = src[i];
++        __sync_synchronize();
++        return kIOReturnSuccess;
++    }
++    case WLAN_OP_IRQ_ENABLE:
++        a1260_mt6580_wlan_irq_set(1);
++        return kIOReturnSuccess;
++    case WLAN_OP_IRQ_DISABLE:
++        a1260_mt6580_wlan_irq_set(0);
++        return kIOReturnSuccess;
++    default:
++        return kIOReturnBadArgument;
++    }
++}
++
++IOReturn MT6580WiFiBridge::opWaitIrq(uint32_t which, uint32_t lastSeq, uint32_t timeoutMs,
++                                     uint64_t *out, uint32_t *outCount)
++{
++    if (timeoutMs > 5000U) timeoutMs = 5000U;
++    volatile uint32_t *ctr = 0;
++    if (which == 0U)      ctr = &a1260_btif_irq_cnt;
++    else if (which == 1U) ctr = &a1260_bgf_irq_cnt;
++    else if (which == 2U) ctr = &a1260_wlan_irq_cnt;
++    else return kIOReturnBadArgument;
++
++    if (which == 2U && a1260_wlan_irq_enabled && !a1260_wlan_irq_armed && *ctr == lastSeq)
++        a1260_mt6580_wlan_irq_set(1);
++    if (which == 1U && !a1260_bgf_irq_enabled && *ctr == lastSeq)
++        a1260_mt6580_bgf_irq_set(1);
++
++    if (*ctr == lastSeq && timeoutMs > 0) {
++        assert_wait_timeout((event_t)ctr, THREAD_ABORTSAFE, timeoutMs, 1000 * NSEC_PER_USEC);
++        if (*ctr != lastSeq)
++            clear_wait(current_thread(), THREAD_AWAKENED);
++        else
++            thread_block(THREAD_CONTINUE_NULL);
++    }
++    if (out && outCount && *outCount >= 1) {
++        out[0] = *ctr;
++        *outCount = 1;
++    }
++    return kIOReturnSuccess;
++}
++
++IOReturn MT6580WiFiBridge::opEn0Ctrl(uint32_t op, const uint8_t *inBuf, uint32_t inLen)
++{
++    if (op == 0U) { /* set MAC */
++        if (!inBuf || inLen < 6) return kIOReturnBadArgument;
++        return (a1260_en0_set_mac(inBuf) == 0) ? kIOReturnSuccess : kIOReturnError;
++    }
++    if (op == 1U) return (a1260_en0_set_link(1) == 0) ? kIOReturnSuccess : kIOReturnError;
++    if (op == 2U) return (a1260_en0_set_link(0) == 0) ? kIOReturnSuccess : kIOReturnError;
++    return kIOReturnBadArgument;
++}
++
++IOReturn MT6580WiFiBridge::opEn0Rx(const uint8_t *inBuf, uint32_t inLen)
++{
++    return (a1260_en0_rx_frame(inBuf, inLen) == 0) ? kIOReturnSuccess : kIOReturnError;
++}
++
++IOReturn MT6580WiFiBridge::opEn0TxDequeue(uint32_t timeoutMs, uint8_t *outBuf, uint32_t *outLen)
++{
++    if (!outBuf || !outLen || *outLen == 0) return kIOReturnBadArgument;
++    uint32_t got = 0;
++    int r = a1260_en0_tx_dequeue(outBuf, *outLen, timeoutMs, &got);
++    if (r < 0) return kIOReturnError;
++    *outLen = got;
++    return kIOReturnSuccess;
++}
++
++IOReturn MT6580WiFiBridge::opGetInfo(uint64_t *out, uint32_t *outCount)
++{
++    if (!out || !outCount || *outCount < 8) return kIOReturnBadArgument;
++    out[0] = MT6580_CONN_EMI_PA;
++    out[1] = chipId;
++    out[2] = consysOn ? 1ULL : 0ULL;
++    out[3] = a1260_en0_ready;
++    out[4] = a1260_btif_irq_cnt;
++    out[5] = a1260_bgf_irq_cnt;
++    out[6] = a1260_wlan_irq_cnt;
++    out[7] = mpuViol;
++    *outCount = 8;
++    return kIOReturnSuccess;
++}
++
++void MT6580WiFiBridge::dumpStatus(void (*emit)(const char *s))
++{
++    if (!emit) return;
++    char buf[192];
++    uint8_t mac[6] = {0};
++    a1260_en0_get_mac(mac);
++    snprintf(buf, sizeof(buf),
++             "MT6580-WiFi mapped=%u consysOn=%u chip=0x%x err=%u emi=0x%08x v18=%u v28=%u v33w=%u v33lv=%u\n",
++             (unsigned)hwMapped, (unsigned)consysOn, (unsigned)chipId, (unsigned)lastErr,
++             MT6580_CONN_EMI_PA, (unsigned)v18On, (unsigned)v28On,
++             (unsigned)v33WifiOn, (unsigned)vcn33Level);
++    emit(buf);
++    snprintf(buf, sizeof(buf),
++             "  MPU r5=%08x/%08x r6=%08x/%08x viol=%08x/%08x | IRQ btif=%u(ovr=%u) bgf=%u wlan=%u\n",
++             (unsigned)mpuR5, (unsigned)mpuP45, (unsigned)mpuR6, (unsigned)mpuP67,
++             (unsigned)mpuViol, (unsigned)mpuViolAddr,
++             (unsigned)a1260_btif_irq_cnt, (unsigned)a1260_btif_rx_overruns,
++             (unsigned)a1260_bgf_irq_cnt, (unsigned)a1260_wlan_irq_cnt);
++    emit(buf);
++    snprintf(buf, sizeof(buf),
++             "  en0 ready=%u mac=%02x:%02x:%02x:%02x:%02x:%02x tx=%u(drop=%u) rx=%u(drop=%u)\n",
++             (unsigned)a1260_en0_ready,
++             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
++             (unsigned)a1260_en0_tx_pkts, (unsigned)a1260_en0_tx_drops,
++             (unsigned)a1260_en0_rx_pkts, (unsigned)a1260_en0_rx_drops);
++    emit(buf);
++}
++
++IOReturn MT6580WiFiBridge::newUserClient(task_t task, void *security, UInt32 type,
++                                         OSDictionary *properties, IOUserClient **handler)
++{
++    MT6580WiFiUserClient *uc = new MT6580WiFiUserClient;
++    if (!uc) return kIOReturnNoMemory;
++    if (!uc->initWithTask(task, security, type, properties) || !uc->attach(this) || !uc->start(this)) {
++        uc->release();
++        return kIOReturnError;
++    }
++    *handler = uc;
++    return kIOReturnSuccess;
++}
++
++bool MT6580WiFiUserClient::initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties)
++{
++    owner = 0;
++    return IOUserClient::initWithTask(task, security, type, properties);
++}
++
++bool MT6580WiFiUserClient::start(IOService *provider)
++{
++    owner = OSDynamicCast(MT6580WiFiBridge, provider);
++    return owner && IOUserClient::start(provider);
++}
++
++IOReturn MT6580WiFiUserClient::clientClose(void)
++{
++    terminate();
++    return kIOReturnSuccess;
++}
++
++IOReturn MT6580WiFiUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
++                                                   IOMemoryDescriptor **memory)
++{
++    if (!owner || type != 0) return kIOReturnUnsupported;
++    IOMemoryDescriptor *d = owner->getEmiR6Descriptor();
++    if (!d) return kIOReturnNotReady;
++    d->retain();
++    *memory = d;
++    *options = kIOMapInhibitCache;
++    return kIOReturnSuccess;
++}
++
++IOReturn MT6580WiFiUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++                                              IOExternalMethodDispatch *, OSObject *, void *)
++{
++    if (!owner || !args) return kIOReturnBadArgument;
++    uint32_t outStructLen = (uint32_t)args->structureOutputSize;
++    IOReturn r = kIOReturnUnsupported;
++
++    switch (selector) {
++    case WIFI_SEL_GET_INFO:
++        r = owner->opGetInfo(args->scalarOutput, &args->scalarOutputCount);
++        break;
++    case WIFI_SEL_CONNSYS_PWR:
++        if (args->scalarInputCount < 1) return kIOReturnBadArgument;
++        r = owner->opConsysPower(args->scalarInput[0] != 0, args->scalarOutput, &args->scalarOutputCount);
++        break;
++    case WIFI_SEL_PALDO_CTRL:
++        if (args->scalarInputCount < 2) return kIOReturnBadArgument;
++        r = owner->opPaldoCtrl((uint32_t)args->scalarInput[0], args->scalarInput[1] != 0,
++                               args->scalarOutput, &args->scalarOutputCount);
++        break;
++    case WIFI_SEL_SET_VCN33:
++        if (args->scalarInputCount < 1) return kIOReturnBadArgument;
++        r = owner->opSetVcn33((uint32_t)args->scalarInput[0]);
++        break;
++    case WIFI_SEL_BTIF_OP:
++        if (args->scalarInputCount < 2) return kIOReturnBadArgument;
++        r = owner->opBtif((uint32_t)args->scalarInput[0], (uint32_t)args->scalarInput[1],
++                          (const uint8_t *)args->structureInput, (uint32_t)args->structureInputSize,
++                          (uint8_t *)args->structureOutput, &outStructLen,
++                          args->scalarOutput, &args->scalarOutputCount);
++        args->structureOutputSize = outStructLen;
++        break;
++    case WIFI_SEL_WLAN_REG:
++        if (args->scalarInputCount < 3) return kIOReturnBadArgument;
++        r = owner->opWlanReg((uint32_t)args->scalarInput[0], (uint32_t)args->scalarInput[1],
++                             (uint32_t)args->scalarInput[2],
++                             (const uint8_t *)args->structureInput, (uint32_t)args->structureInputSize,
++                             (uint8_t *)args->structureOutput, &outStructLen,
++                             args->scalarOutput, &args->scalarOutputCount);
++        args->structureOutputSize = outStructLen;
++        break;
++    case WIFI_SEL_WAIT_IRQ:
++        if (args->scalarInputCount < 3) return kIOReturnBadArgument;
++        r = owner->opWaitIrq((uint32_t)args->scalarInput[0], (uint32_t)args->scalarInput[1],
++                             (uint32_t)args->scalarInput[2],
++                             args->scalarOutput, &args->scalarOutputCount);
++        break;
++    case WIFI_SEL_EN0_CTRL:
++        if (args->scalarInputCount < 1) return kIOReturnBadArgument;
++        r = owner->opEn0Ctrl((uint32_t)args->scalarInput[0],
++                             (const uint8_t *)args->structureInput, (uint32_t)args->structureInputSize);
++        break;
++    case WIFI_SEL_EN0_RX:
++        r = owner->opEn0Rx((const uint8_t *)args->structureInput, (uint32_t)args->structureInputSize);
++        break;
++    case WIFI_SEL_EN0_TX_DEQUEUE:
++        if (args->scalarInputCount < 1) return kIOReturnBadArgument;
++        r = owner->opEn0TxDequeue((uint32_t)args->scalarInput[0],
++                                  (uint8_t *)args->structureOutput, &outStructLen);
++        args->structureOutputSize = outStructLen;
++        break;
++    default:
++        break;
++    }
++    return r;
++}
++
++extern "C" void mt6580_register_wifi(IOService *provider)
++{
++    if (!provider || !PE_mt6580_selected()) return;
++    MT6580WiFiBridge *w = new MT6580WiFiBridge;
++    if (!w) return;
++    if (!w->init() || !w->attach(provider) || !w->start(provider)) {
++        w->release();
++        return;
++    }
++    w->registerService();
++    w->release();
++}
++
++extern "C" void a1260_mt6580_wifi_cmd(const char *arg, void (*emit)(const char *s))
++{
++    if (!emit) return;
++    if (!g_mt6580_wifi) {
++        emit("MT6580WiFiBridge not initialized\n");
++        return;
++    }
++    if (arg && !strcmp(arg, "on")) {
++        uint64_t out[2] = {0, 0};
++        uint32_t cnt = 2;
++        IOReturn r = g_mt6580_wifi->opConsysPower(true, out, &cnt);
++        char b[96];
++        snprintf(b, sizeof(b), "wifi on -> ret=0x%x chip=0x%x emi=0x%08x\n",
++                 (unsigned)r, (unsigned)out[0], (unsigned)out[1]);
++        emit(b);
++    } else if (arg && !strcmp(arg, "off")) {
++        uint64_t out[2] = {0, 0};
++        uint32_t cnt = 2;
++        IOReturn r = g_mt6580_wifi->opConsysPower(false, out, &cnt);
++        char b[64];
++        snprintf(b, sizeof(b), "wifi off -> ret=0x%x\n", (unsigned)r);
++        emit(b);
++    }
++    g_mt6580_wifi->dumpStatus(emit);
++}
++#endif
 diff --git a/xnu/iokit/IOKit/storage/Makefile b/xnu/iokit/IOKit/storage/Makefile
 new file mode 100644
 index 0000000..12c5b70
@@ -8546,18 +9970,19 @@ index 7cd9ba3..4b3ed5b 100644
  	    matching = IOBSDNameMatching( look );
  	}
 diff --git a/xnu/iokit/conf/files.arm b/xnu/iokit/conf/files.arm
-index ce77489..9e603b6 100644
+index ce77489..ac03359 100644
 --- a/xnu/iokit/conf/files.arm
 +++ b/xnu/iokit/conf/files.arm
-@@ -14,6 +14,7 @@ iokit/Drivers//KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp        optional
+@@ -14,6 +14,8 @@ iokit/Drivers//KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp        optional
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabDisplay.cpp     optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabPointer.cpp     optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabHIDTouch.cpp    optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580MaliGPU.cpp      optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/MT6580WiFi.cpp         optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleS5L8930XIO.cpp    optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMSoftIICController.cpp	optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMNMI.cpp        optional iokitcpp
-@@ -43,6 +44,8 @@ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabPL181.cpp optional iokit
+@@ -43,6 +45,8 @@ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LabPL181.cpp optional iokit
  
  # Retained actual018 read-only Leo SD/HFS source objects
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoSDCC2.cpp optional iokitcpp
@@ -14731,10 +16156,10 @@ index eabcae1..5fdad0b 100644
  }
 diff --git a/xnu/pexpert/arm/pe_mt6580.c b/xnu/pexpert/arm/pe_mt6580.c
 new file mode 100644
-index 0000000..c0592c6
+index 0000000..d1809f8
 --- /dev/null
 +++ b/xnu/pexpert/arm/pe_mt6580.c
-@@ -0,0 +1,627 @@
+@@ -0,0 +1,760 @@
 +/* MT6580 Platform Expert clock and GICv2 CPU interface. */
 +
 +#include <mach/mach_types.h>
@@ -14769,6 +16194,12 @@ index 0000000..c0592c6
 +    MT6580_MALI_GP_IRQ = 32 + 144,
 +    MT6580_MALI_PP0_IRQ = 32 + 146,
 +    MT6580_MALI_PP1_IRQ = 32 + 148,
++    MT6580_BTIF_SPI = 67,
++    MT6580_BGF_SPI = 154,
++    MT6580_WLAN_SPI = 155,
++    MT6580_BTIF_IRQ = 32 + 67,
++    MT6580_BGF_IRQ = 32 + 154,
++    MT6580_WLAN_IRQ = 32 + 155,
 +    GICD_IGROUPR0 = 0x080,
 +    GICD_ISENABLER0 = 0x100,
 +    GICD_ICENABLER0 = 0x180,
@@ -14799,6 +16230,7 @@ index 0000000..c0592c6
 +static uintptr_t sysirq_page;
 +static uintptr_t rdma0_regs;
 +static uintptr_t mali_regs;
++static uintptr_t btif_regs;
 +static uint64_t counter_origin;
 +static boolean_t timer_clock_ready;
 +static boolean_t platform_selected;
@@ -14820,6 +16252,20 @@ index 0000000..c0592c6
 +volatile uint32_t a1260_mali_irq_storm = 0;
 +volatile uint32_t a1260_mali_gp_irq_stat = 0;
 +volatile uint32_t a1260_mali_pp_irq_stat[2] = {0, 0};
++
++volatile uint32_t a1260_btif_irq_enabled = 0;
++volatile uint32_t a1260_btif_irq_cnt = 0;
++volatile uint32_t a1260_btif_rx_overruns = 0;
++volatile uint8_t  a1260_btif_rx_buf[4096];
++volatile uint32_t a1260_btif_rx_head = 0; /* written by ISR */
++volatile uint32_t a1260_btif_rx_tail = 0; /* written by consumer */
++
++volatile uint32_t a1260_bgf_irq_enabled = 0;
++volatile uint32_t a1260_bgf_irq_cnt = 0;
++
++volatile uint32_t a1260_wlan_irq_enabled = 0;
++volatile uint32_t a1260_wlan_irq_armed = 0;
++volatile uint32_t a1260_wlan_irq_cnt = 0;
 +
 +static void mt6580_gic_config_spi_low(uint32_t spi, int enable)
 +{
@@ -14906,6 +16352,50 @@ index 0000000..c0592c6
 +    mt6580_gic_config_spi_low(MT6580_MALI_GP_SPI, 1);
 +    mt6580_gic_config_spi_low(MT6580_MALI_PP0_SPI, 1);
 +    mt6580_gic_config_spi_low(MT6580_MALI_PP1_SPI, 1);
++}
++
++void a1260_mt6580_btif_irq_set(uintptr_t btif_kva, int enable)
++{
++    if (!platform_selected || !gicd || !gicc)
++        return;
++    if (!enable) {
++        mt6580_gic_config_spi_low(MT6580_BTIF_SPI, 0);
++        a1260_btif_irq_enabled = 0;
++        return;
++    }
++    if (!btif_kva)
++        return;
++    btif_regs = btif_kva;
++    a1260_btif_irq_enabled = 1;
++    mt6580_gic_config_spi_low(MT6580_BTIF_SPI, 1);
++}
++
++void a1260_mt6580_bgf_irq_set(int enable)
++{
++    if (!platform_selected || !gicd || !gicc)
++        return;
++    if (!enable) {
++        mt6580_gic_config_spi_low(MT6580_BGF_SPI, 0);
++        a1260_bgf_irq_enabled = 0;
++        return;
++    }
++    a1260_bgf_irq_enabled = 1;
++    mt6580_gic_config_spi_low(MT6580_BGF_SPI, 1);
++}
++
++void a1260_mt6580_wlan_irq_set(int enable)
++{
++    if (!platform_selected || !gicd || !gicc)
++        return;
++    if (!enable) {
++        mt6580_gic_config_spi_low(MT6580_WLAN_SPI, 0);
++        a1260_wlan_irq_armed = 0;
++        a1260_wlan_irq_enabled = 0;
++        return;
++    }
++    a1260_wlan_irq_enabled = 1;
++    a1260_wlan_irq_armed = 1;
++    mt6580_gic_config_spi_low(MT6580_WLAN_SPI, 1);
 +}
 +
 +void a1260_mt6580_vblank_irq_set(int enable)
@@ -15135,6 +16625,9 @@ index 0000000..c0592c6
 +    if (scheduler_irq_active) {
 +        a1260_mt6580_vblank_irq_set(0);
 +        a1260_mt6580_mali_irqs_set(0, 0);
++        a1260_mt6580_btif_irq_set(0, 0);
++        a1260_mt6580_bgf_irq_set(0);
++        a1260_mt6580_wlan_irq_set(0);
 +        scheduler_irq_active = FALSE;
 +        mt6580_set_timer_control(0);
 +        regwrite32(gicd + GICD_ICPENDR0, timer_irq_bit);
@@ -15179,7 +16672,10 @@ index 0000000..c0592c6
 +        if (pending < 1020 && pending != MT6580_TIMER_IRQ &&
 +            !(a1260_vblank_irq_enabled && pending == MT6580_RDMA0_IRQ) &&
 +            !(a1260_mali_irq_enabled &&
-+              (pending == MT6580_MALI_GP_IRQ || pending == MT6580_MALI_PP0_IRQ || pending == MT6580_MALI_PP1_IRQ)))
++              (pending == MT6580_MALI_GP_IRQ || pending == MT6580_MALI_PP0_IRQ || pending == MT6580_MALI_PP1_IRQ)) &&
++            !(pending == MT6580_BTIF_IRQ) &&
++            !(pending == MT6580_BGF_IRQ) &&
++            !(pending == MT6580_WLAN_IRQ))
 +            panic("A1260: unexpected pending IRQ %u", pending);
 +    }
 +#endif
@@ -15191,6 +16687,68 @@ index 0000000..c0592c6
 +#endif
 +    if (id >= 1020)
 +        return;
++    if (id == MT6580_BTIF_IRQ) {
++        /* Drain BTIF RX FIFO into lockless 4 KiB SPSC ring buffer (btif.c:178-189). */
++        static uint32_t btif_spur_streak = 0;
++        if (btif_regs && a1260_btif_irq_enabled) {
++            uint32_t pending = regread32(btif_regs + 0x08u); /* IIR_FCR */
++            if (pending & ((1u << 2) | (1u << 6))) {
++                btif_spur_streak = 0;
++                for (unsigned n = 0; n < 256u; ++n) {
++                    uint32_t lsr = regread32(btif_regs + 0x14u);
++                    if (lsr & 2u)
++                        ++a1260_btif_rx_overruns;
++                    if (!(lsr & 1u))
++                        break;
++                    uint8_t ch = (uint8_t)(regread32(btif_regs + 0x00u) & 0xffu);
++                    uint32_t h = a1260_btif_rx_head;
++                    uint32_t next = (h + 1u) & 4095u;
++                    if (next != a1260_btif_rx_tail) {
++                        a1260_btif_rx_buf[h] = ch;
++                        a1260_btif_rx_head = next;
++                    } else {
++                        ++a1260_btif_rx_overruns;
++                    }
++                }
++            } else {
++                if (++btif_spur_streak >= 32u) {
++                    regwrite32(btif_regs + 0x04u, 0u);
++                    mt6580_gic_config_spi_low(MT6580_BTIF_SPI, 0);
++                    a1260_btif_irq_enabled = 0;
++                }
++            }
++        } else {
++            mt6580_gic_config_spi_low(MT6580_BTIF_SPI, 0);
++        }
++        __asm__ volatile("dsb sy" ::: "memory");
++        regwrite32(gicc + GICC_EOIR, ack);
++        __asm__ volatile("dsb sy" ::: "memory");
++        ++a1260_btif_irq_cnt;
++        thread_wakeup((event_t)&a1260_btif_irq_cnt);
++        return;
++    }
++    if (id == MT6580_BGF_IRQ) {
++        /* One-shot mask matching Linux bgf_interrupt(). */
++        mt6580_gic_config_spi_low(MT6580_BGF_SPI, 0);
++        a1260_bgf_irq_enabled = 0;
++        regwrite32(gicc + GICC_EOIR, ack);
++        __asm__ volatile("dsb sy" ::: "memory");
++        ++a1260_bgf_irq_cnt;
++        thread_wakeup((event_t)&a1260_bgf_irq_cnt);
++        return;
++    }
++    if (id == MT6580_WLAN_IRQ) {
++        /* One-shot mask: userspace clears WHISR and re-arms before waiting next IRQ. */
++        regwrite32(gicd + GICD_ICENABLER0 + (MT6580_WLAN_IRQ / 32u) * 4u,
++                   1u << (MT6580_WLAN_IRQ & 31u));
++        a1260_wlan_irq_armed = 0;
++        __asm__ volatile("dsb sy" ::: "memory");
++        regwrite32(gicc + GICC_EOIR, ack);
++        __asm__ volatile("dsb sy" ::: "memory");
++        ++a1260_wlan_irq_cnt;
++        thread_wakeup((event_t)&a1260_wlan_irq_cnt);
++        return;
++    }
 +    if (id == MT6580_MALI_GP_IRQ) {
 +        static uint32_t gp_spur_streak = 0;
 +        uint32_t st = mali_regs ? regread32(mali_regs + 0x0030u) : 0u; /* LIMA_GP_INT_STAT */
@@ -16023,10 +17581,10 @@ index 0000000..0238018
 +}
 diff --git a/xnu/pexpert/arm/pe_mt6580_usb.c b/xnu/pexpert/arm/pe_mt6580_usb.c
 new file mode 100644
-index 0000000..5e9c32d
+index 0000000..70602cf
 --- /dev/null
 +++ b/xnu/pexpert/arm/pe_mt6580_usb.c
-@@ -0,0 +1,1227 @@
+@@ -0,0 +1,1230 @@
 +/*
 + * MT6580 MUSB Peripheral + USB 2.0 CDC-ACM Live Debug Serial Console for A1260.
 + *
@@ -16781,6 +18339,9 @@ index 0000000..5e9c32d
 +    } else if (!strcmp(line, "gpu")) {
 +        extern void a1260_mt6580_gpu_cmd(void (*emit)(const char *s));
 +        a1260_mt6580_gpu_cmd(usb_reply_str);
++    } else if (!strcmp(line, "wifi") || !strncmp(line, "wifi ", 5)) {
++        extern void a1260_mt6580_wifi_cmd(const char *arg, void (*emit)(const char *s));
++        a1260_mt6580_wifi_cmd(line[4] == ' ' ? line + 5 : "", usb_reply_str);
 +    } else if (!strncmp(line, "bl ", 3)) {
 +        extern void a1260_mt6580_set_backlight(unsigned level);
 +        int lv = 0;
